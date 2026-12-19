@@ -1,4 +1,5 @@
 pub mod css;
+pub mod about;
 pub mod dom;
 pub mod font;
 pub mod html;
@@ -8,3 +9,7 @@ pub mod net;
 pub mod page;
 pub mod paint;
 pub mod style;
+pub mod features;
+pub mod inspect;
+pub mod omnibox;
+pub mod reader;

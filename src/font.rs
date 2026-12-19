@@ -158,6 +158,10 @@ impl FontSystem {
         Ok(self.fonts.len() - 1)
     }
 
+    pub fn font_names(&self) -> Vec<String> {
+        self.fonts.iter().map(|f| f.name.clone()).collect()
+    }
+
     pub fn font_name(&self, idx: usize) -> &str {
         &self.fonts[idx].name
     }

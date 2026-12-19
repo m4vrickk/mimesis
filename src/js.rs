@@ -82,7 +82,7 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
     let op = arg_str(args, 0, ctx)?;
     match op.as_str() {
         "location" => return Ok(s(with_host(|h| h.location.clone()))),
-        "ua" => return Ok(s(net::USER_AGENT)),
+        "ua" => return Ok(s(net::user_agent())),
         "vw" => return Ok(s(with_host(|h| h.vw.to_string()))),
         "vh" => return Ok(s(with_host(|h| h.vh.to_string()))),
         "log" => {

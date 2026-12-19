@@ -2,7 +2,46 @@
 
 use url::Url;
 
-pub const USER_AGENT: &str = "Mozilla/5.0 (compatible; Mimesis/0.1; +https://github.com/m4vrickk/mimesis)";
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (compatible; Mimesis/0.1; +https://github.com/m4vrickk/mimesis)";
+
+use std::cell::RefCell;
+use std::time::Instant;
+
+pub struct NetEntry {
+    pub url: String,
+    pub status: String,
+    pub bytes: usize,
+    pub ms: u128,
+}
+
+thread_local! {
+    static LOG: RefCell<Vec<NetEntry>> = const { RefCell::new(Vec::new()) };
+    static UA: RefCell<Option<String>> = const { RefCell::new(None) };
+    static UPGRADE: RefCell<bool> = const { RefCell::new(true) };
+}
+
+pub fn set_user_agent(ua: &str) {
+    UA.with(|u| *u.borrow_mut() = Some(ua.to_string()));
+}
+pub fn user_agent() -> String {
+    UA.with(|u| u.borrow().clone()).unwrap_or_else(|| DEFAULT_USER_AGENT.to_string())
+}
+pub fn set_https_upgrade(on: bool) {
+    UPGRADE.with(|u| *u.borrow_mut() = on);
+}
+pub fn take_log() -> Vec<NetEntry> {
+    LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+}
+fn record(url: &Url, status: String, bytes: usize, start: Instant) {
+    LOG.with(|l| l.borrow_mut().push(NetEntry { url: url.to_string(), status, bytes, ms: start.elapsed().as_millis() }));
+}
+
+fn is_local_host(u: &Url) -> bool {
+    match u.host_str() {
+        Some(h) => h == "localhost" || h.starts_with("127.") || h.starts_with("10.") || h.starts_with("192.168.") || h.ends_with(".local") || h == "[::1]",
+        None => true,
+    }
+}
 
 pub struct Resource {
     pub url: Url,
@@ -52,6 +91,29 @@ fn base64_decode(s: &str) -> Vec<u8> {
 }
 
 pub fn fetch(url: &Url) -> Result<Resource, String> {
+    let start = Instant::now();
+    let upgrade = url.scheme() == "http" && !is_local_host(url) && UPGRADE.with(|u| *u.borrow());
+    if upgrade {
+        let mut https = url.clone();
+        if https.set_scheme("https").is_ok() {
+            if let Ok(r) = fetch_inner(&https, start) {
+                return Ok(r);
+            }
+        }
+    }
+    fetch_inner(url, start)
+}
+
+fn fetch_inner(url: &Url, start: Instant) -> Result<Resource, String> {
+    let r = fetch_raw(url);
+    match &r {
+        Ok(res) => record(url, "200".into(), res.bytes.len(), start),
+        Err(e) => record(url, format!("ERR {}", e.chars().take(40).collect::<String>()), 0, start),
+    }
+    r
+}
+
+fn fetch_raw(url: &Url) -> Result<Resource, String> {
     match url.scheme() {
         "file" => {
             let path = url.to_file_path().map_err(|_| "bad file url".to_string())?;
@@ -77,7 +139,7 @@ pub fn fetch(url: &Url) -> Result<Resource, String> {
         }
         "http" | "https" => {
             let mut resp = ureq::get(url.as_str())
-                .header("User-Agent", USER_AGENT)
+                .header("User-Agent", &user_agent())
                 .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
                 .call()
                 .map_err(|e| format!("{}: {}", url, e))?;

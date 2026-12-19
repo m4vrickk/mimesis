@@ -1,0 +1,200 @@
+# name|status|note   (status: done | partial | planned)
+Tab Groups with Independent Processes|planned|
+Vertical Tabs|planned|
+Per-Site Permissions|planned|
+Profiles|planned|
+Native Split View|planned|
+Workspace Persistence|planned|
+Reader Mode|partial|Heuristic article extraction + clean template; `--reader` flag
+Custom Search Providers|done|Provider table in omnibox; default + keyword shortcuts
+Site Isolation|planned|
+Speculative Loading|planned|
+Memory Pressure Manager|planned|
+Back-Forward Cache|planned|
+HTTP/3 and QUIC|planned|
+Advanced Font Shaping|partial|HarfBuzz via rustybuzz (kerning, ligatures, marks); no bidi or vertical text yet
+GPU Rasterization|planned|
+WebGPU|planned|
+Remote Debugging Protocol|planned|
+Network Waterfall Inspector|partial|`--net-log` prints per-request status, bytes and timing
+CSS Layout Inspector|partial|`--dump-layout` prints the box tree with geometry
+Performance Profiler|planned|
+DOM Mutation Breakpoints|planned|
+Web Compatibility Dashboard|done|about:compat lists every feature and status
+Native Vertical Reading|planned|
+Per-Site Rendering Controls|planned|
+Advanced Find-in-Page|planned|
+Native Page Translation|planned|
+Tab Resource Monitor|planned|
+Integrated Accessibility Tree|planned|
+about:blank|done|Empty document
+about:config|partial|Read-only view of engine settings
+about:about|done|Index of all internal pages
+about:version|done|Engine version, target, dependencies
+about:memory|planned|
+about:performance|planned|
+about:processes|planned|
+about:flags|planned|
+about:settings|planned|
+about:downloads|planned|
+about:history|planned|
+about:cache|planned|
+about:crashes|planned|
+about:networking|partial|Describes the networking stack
+about:compat|done|Feature registry
+about:debugging|planned|
+about:devtools|planned|
+about:gpu|planned|
+about:policies|planned|
+about:profiles|planned|
+about:serviceworkers|planned|
+about:telemetry|planned|
+about:unloads|planned|
+about:certificate|planned|
+about:license|done|Project license text
+about:support|planned|
+about:reader|partial|Explains reader mode usage
+about:home|done|Start page
+about:newtab|done|Start page
+about:welcome|done|Welcome page
+about:privatebrowsing|planned|
+about:sessionrestore|planned|
+about:logins|planned|
+about:sync|planned|
+about:addons|planned|
+about:extensions|planned|
+about:plugins|planned|
+about:serviceworker-internals|planned|
+about:webrtc|planned|
+about:media|planned|
+about:media-internals|planned|
+about:net-internals|planned|
+about:neterror|done|Network error template
+about:certerror|done|Certificate error template
+about:blocked|done|Blocked content template
+about:crash|planned|
+about:hang|planned|
+about:restartrequired|planned|
+about:robots|done|Static page
+about:credits|partial|Dependency list
+about:buildconfig|partial|Package version and target triple
+about:config-export|planned|
+about:config-import|planned|
+about:permissions|planned|
+about:site-data|planned|
+about:storage|planned|
+about:storage-usage|planned|
+about:security|planned|
+about:certificates|planned|
+about:connections|planned|
+about:dns|planned|
+about:cache-storage|planned|
+about:indexeddb|planned|
+about:localstorage|planned|
+about:cookies|planned|
+about:webauthn|planned|
+about:accessibility|planned|
+about:translations|planned|
+about:search|done|Lists search providers and shortcuts
+about:protocols|done|Supported URL schemes
+about:schemes|done|Supported URL schemes
+about:internals|planned|
+about:diagnostics|planned|
+about:logging|planned|
+about:tracing|planned|
+about:histograms|planned|
+about:metrics|planned|
+about:startup|planned|
+about:shutdown|planned|
+about:tasks|planned|
+about:threads|planned|
+about:memory-report|planned|
+about:rendering|partial|Describes the render pipeline
+about:compositor|planned|
+about:layers|planned|
+about:graphics|planned|
+about:fonts|done|Fonts discovered and loaded by the font system
+about:color-management|planned|
+about:downloads-internals|planned|
+about:bookmarks|planned|
+about:readinglist|planned|
+about:shortcuts|done|Lists keyword shortcuts
+Tab Snoozing|planned|
+Automatic Tab Discarding|planned|
+Tab Audio Mixer|planned|
+Tab Search|planned|
+Tab Duplicate Detection|planned|
+Tab Activity Indicators|planned|
+Tab Memory Limits|planned|
+Multi-Account Containers|planned|
+Temporary Containers|planned|
+Cookie Isolation|planned|
+Automatic Cookie Cleanup|planned|
+Site-Specific User Agents|planned|
+User-Agent Overrides|done|`--user-agent`
+Custom Protocol Handlers|planned|
+External Application Integration|planned|
+Native Download Manager|planned|
+Download Queue Management|planned|
+Download Acceleration|planned|
+Bookmark Tagging|planned|
+Bookmark Deduplication|planned|
+Smart Bookmark Search|planned|
+Bookmark Snapshots|planned|
+History Search Index|planned|
+Session Recovery|planned|
+Automatic Session Checkpoints|planned|
+Website Notification Center|planned|
+Global Media Controls|planned|
+Picture-in-Picture|planned|
+Background Audio Playback|planned|
+Automatic HTTPS Upgrades|done|http -> https first, falls back to http on failure (not for localhost)
+DNS-over-HTTPS|planned|
+DNS Prefetching|planned|
+Certificate Transparency Monitoring|planned|
+Strict Transport Security Management|planned|
+Content Security Policy Inspector|planned|
+Mixed Content Blocking|planned|
+Third-Party Cookie Blocking|planned|
+Tracking Protection|planned|
+Fingerprinting Protection|planned|
+Referrer Policy Controls|planned|
+WebSocket Inspector|planned|
+WebRTC Controls|planned|
+Web Manifest Viewer|planned|
+PWA Installation|planned|
+Web App Management|planned|
+Offline Website Access|planned|
+Web Archive Export|planned|
+Full-Page Screenshot|done|Renders the whole document to PNG
+Full-Page PDF Export|planned|
+Screenshot Annotation|planned|
+Element Picker|planned|
+Page Source Viewer|done|`view-source:` URLs
+DOM Tree Search|planned|
+JavaScript Console|partial|console.* captured and printed; no interactive console
+JavaScript Snippet Runner|planned|
+Responsive Design Mode|partial|Viewport via `-w`/`-H`; media queries evaluated
+Device Emulation|partial|Viewport + `--user-agent`; no touch or DPR
+Network Throttling|planned|
+Geolocation Emulation|planned|
+Touch Event Emulation|planned|
+Storage Inspector|planned|
+Cookie Inspector|planned|
+Font Inspector|planned|
+Animation Inspector|planned|
+Accessibility Audit|planned|
+Lighthouse-Style Auditing|planned|
+Built-in QR Code Generator|planned|
+Link Preview|planned|
+URL Cleaner|done|Strips utm_*, fbclid, gclid, and similar tracking parameters
+Automatic Reader Extraction|partial|Paragraph-density scoring; no site-specific rules
+Clipboard History|planned|
+Search Suggestions|planned|
+Address Bar Calculator|done|Recursive-descent evaluator: + - * / ^ % and parentheses
+Address Bar Unit Conversion|done|Length, mass, volume, data size, temperature
+Keyword Search Shortcuts|done|`g`, `ddg`, `w`, `gh`, `mdn`, `yt`, `maps`
+Custom Start Page|planned|
+Recently Closed Tabs|planned|
+Tab Session Export|planned|
+Browser Data Import/Export|planned|

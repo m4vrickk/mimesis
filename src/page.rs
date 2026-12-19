@@ -18,11 +18,13 @@ pub struct RenderOptions {
     pub width: u32,
     pub height: u32,
     pub full_page: bool,
+    pub dump_layout: bool,
+    pub dump_dom: bool,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { width: 1024, height: 768, full_page: true }
+        RenderOptions { width: 1024, height: 768, full_page: true, dump_layout: false, dump_dom: false }
     }
 }
 
@@ -30,6 +32,8 @@ pub struct Rendered {
     pub canvas: Canvas,
     pub title: String,
     pub log: Vec<String>,
+    pub layout_dump: String,
+    pub dom_html: String,
 }
 
 fn decode_image(bytes: &[u8]) -> Option<Rc<Image>> {
@@ -116,6 +120,7 @@ pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &Font
 }
 
 pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>) -> Rendered {
+    let dom_html = if opts.dump_dom { dom.serialize(0, true) } else { String::new() };
     let vp = (opts.width as f32, opts.height as f32);
     let author = collect_sheets(&dom, base, vp, &mut log);
     prepare_for_layout(&mut dom);
@@ -174,9 +179,13 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         }
         None => (opts.width, opts.height),
     };
+    let layout_dump = match (&root, opts.dump_layout) {
+        (Some(r), true) => crate::inspect::dump_layout(&dom, r),
+        _ => String::new(),
+    };
     let canvas = match &root {
         Some(r) => paint::paint(r, fonts, bg, w, h),
         None => Canvas::new(w, h, bg),
     };
-    Rendered { canvas, title, log }
+    Rendered { canvas, title, log, layout_dump, dom_html }
 }
