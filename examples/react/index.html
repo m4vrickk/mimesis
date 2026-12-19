@@ -1,0 +1,20 @@
+<!doctype html><html><head><title>React on Mimesis</title>
+<style>body{font-family:sans-serif;margin:24px;background:#fafafa} .card{background:#fff;border:1px solid #ddd;border-radius:8px;padding:14px;margin:10px 0;max-width:420px} .on{border-color:#2a7;background:#effaf3} button{padding:6px 14px}</style></head>
+<body><div id="root"></div>
+<script src="react.production.min.js"></script>
+<script src="react-dom.production.min.js"></script>
+<script>
+const h = React.createElement;
+function Todo({ text, done }) { return h('div', { className: 'card' + (done ? ' on' : '') }, (done ? '✓ ' : '○ ') + text); }
+function App() {
+  const [n, setN] = React.useState(0);
+  React.useEffect(() => { setN(3); }, []);
+  const items = ['Parse HTML', 'Cascade CSS', 'Lay out boxes', 'Run React'];
+  return h('div', null,
+    h('h1', null, 'React hooks, rendered by Mimesis'),
+    h('p', null, 'Effect-driven state: n = ' + n),
+    items.map((t, i) => h(Todo, { key: i, text: t, done: i < n })),
+    h('button', { onClick: () => setN(n + 1) }, 'Add'));
+}
+ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+</script></body></html>

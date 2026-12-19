@@ -60,6 +60,7 @@
     get data() { return N('text', this.__id); }
     set data(v) { N('setText', this.__id, String(v)); }
     get nodeValue() { return this.data; }
+    set nodeValue(v) { this.data = v; }
     get nodeName() { return '#text'; }
   }
   class Element extends Node {
@@ -152,7 +153,7 @@
   Object.defineProperty(document, 'body', { get() { return wrap(+N('root', 'body')); } });
   Object.defineProperty(document, 'head', { get() { return wrap(+N('root', 'head')); } });
 
-  const logger = (lvl) => (...a) => N('log', lvl, a.map((x) => { try { return typeof x === 'object' ? JSON.stringify(x) : String(x); } catch (e) { return String(x); } }).join(' '));
+  const logger = (lvl) => (...a) => N('log', lvl, a.map((x) => { try { return (x instanceof Error ? (x.stack || String(x)) : typeof x === 'object' ? JSON.stringify(x) : String(x)); } catch (e) { return String(x); } }).join(' '));
   g.console = { log: logger('log'), info: logger('info'), warn: logger('warn'), error: logger('error'), debug: logger('debug'), trace() {}, group() {}, groupEnd() {}, time() {}, timeEnd() {}, assert() {}, table: logger('log'), dir: logger('log') };
 
   // timers: run to completion after load, ordered by (time, seq)
@@ -193,6 +194,10 @@
   g.fetch = () => Promise.reject(new Error('fetch is not implemented yet'));
   g.XMLHttpRequest = function () { this.open = this.send = this.setRequestHeader = () => {}; };
   g.MutationObserver = g.IntersectionObserver = g.ResizeObserver = class { observe() {} disconnect() {} unobserve() {} takeRecords() { return []; } };
+  for (const n of ['HTMLIFrameElement','HTMLInputElement','HTMLTextAreaElement','HTMLSelectElement','HTMLAnchorElement','HTMLCanvasElement','HTMLImageElement','HTMLFormElement','HTMLButtonElement','HTMLOptionElement','HTMLTemplateElement','HTMLScriptElement','SVGElement','DocumentFragment','Comment','ShadowRoot','Window','Document','MessageChannel_unused']) { if (!g[n]) g[n] = class extends Element {}; }
+  g.Document = class {}; g.Window = class {};
+  Object.defineProperty(document, 'activeElement', { get() { return document.body; } });
+  Object.defineProperty(document, 'defaultView', { get() { return g; } });
   g.window = g.self = g.top = g.parent = g.globalThis;
   g.document = document;
   g.Node = Node; g.Element = Element; g.HTMLElement = Element; g.Text = Text; g.Event = Event; g.CustomEvent = CustomEvent; g.EventTarget = EventTarget;
