@@ -107,8 +107,12 @@ fn prepare_for_layout(dom: &mut Dom) {
 pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &FontSystem) -> Rendered {
     let mut log = vec![];
     let dom0 = html::parse(html_src);
+    let vp = (opts.width as f32, opts.height as f32);
+    let res = crate::js::run_scripts(dom0, base, vp);
+    log.extend(res.log);
+    let dom0 = res.dom;
     let title = dom0.find_by_tag("title").map(|t| dom0.text_content(t).trim().to_string()).unwrap_or_default();
-    render_dom(dom0, base, opts, fonts, title, log.drain(..).collect())
+    render_dom(dom0, base, opts, fonts, title, log)
 }
 
 pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>) -> Rendered {

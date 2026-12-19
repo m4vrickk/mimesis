@@ -1,0 +1,27 @@
+<!doctype html><html><head><title>JS test</title>
+<style>body{font-family:sans-serif;margin:24px} .item{padding:8px 12px;margin:6px 0;background:#e8f0fe;border-radius:6px} .item.done{background:#d4f5dd;text-decoration:line-through} #status{color:#a00}</style></head>
+<body><h1 id="h">Before script</h1><ul id="list"></ul><p id="status">pending</p>
+<script>
+const h = document.getElementById('h');
+h.textContent = 'Rendered by JavaScript';
+h.style.color = '#1a56db';
+const list = document.querySelector('#list');
+['Parse', 'Style', 'Layout', 'Paint'].forEach((name, i) => {
+  const li = document.createElement('li');
+  li.className = 'item' + (i < 2 ? ' done' : '');
+  li.textContent = (i + 1) + '. ' + name;
+  list.appendChild(li);
+});
+document.body.insertAdjacentHTML;
+document.addEventListener('DOMContentLoaded', () => { document.getElementById('status').textContent = 'DOMContentLoaded fired'; });
+setTimeout(() => {
+  const d = document.createElement('div');
+  d.innerHTML = '<b>timer</b> added <i>html</i>; items=' + document.querySelectorAll('.item').length;
+  document.body.appendChild(d);
+  console.log('timer ran');
+}, 50);
+class A { #x = 1; get x() { return this.#x; } }
+const p = document.createElement('p'); p.textContent = `class+template ok: ${new A().x} ${[1,2,3].map(n => n * 2)}`;
+document.body.appendChild(p);
+Promise.resolve(7).then(v => { p.textContent += ' promise=' + v; });
+</script></body></html>
