@@ -1,0 +1,100 @@
+//! Resource loading: file://, data:, http(s)://
+
+use url::Url;
+
+pub const USER_AGENT: &str = "Mozilla/5.0 (compatible; Mimesis/0.1; +https://github.com/m4vrickk/mimesis)";
+
+pub struct Resource {
+    pub url: Url,
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+}
+
+fn decode_percent(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    let mut out = vec![];
+    let (mut buf, mut bits) = (0u32, 0);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => continue,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+pub fn fetch(url: &Url) -> Result<Resource, String> {
+    match url.scheme() {
+        "file" => {
+            let path = url.to_file_path().map_err(|_| "bad file url".to_string())?;
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+            let ct = match path.extension().and_then(|e| e.to_str()) {
+                Some("html") | Some("htm") => "text/html",
+                Some("css") => "text/css",
+                Some("js") => "text/javascript",
+                Some("png") => "image/png",
+                Some("jpg") | Some("jpeg") => "image/jpeg",
+                Some("gif") => "image/gif",
+                _ => "application/octet-stream",
+            };
+            Ok(Resource { url: url.clone(), bytes, content_type: ct.into() })
+        }
+        "data" => {
+            let rest = &url.as_str()[5..];
+            let (meta, data) = rest.split_once(',').ok_or("bad data url")?;
+            let is_b64 = meta.ends_with(";base64");
+            let ct = meta.trim_end_matches(";base64").split(';').next().unwrap_or("text/plain");
+            let bytes = if is_b64 { base64_decode(data) } else { decode_percent(data) };
+            Ok(Resource { url: url.clone(), bytes, content_type: if ct.is_empty() { "text/plain".into() } else { ct.into() } })
+        }
+        "http" | "https" => {
+            let mut resp = ureq::get(url.as_str())
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                .call()
+                .map_err(|e| format!("{}: {}", url, e))?;
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let bytes = resp.body_mut().read_to_vec().map_err(|e| e.to_string())?;
+            Ok(Resource { url: url.clone(), bytes, content_type: ct })
+        }
+        other => Err(format!("unsupported scheme: {}", other)),
+    }
+}
+
+pub fn fetch_text(url: &Url) -> Result<String, String> {
+    let r = fetch(url)?;
+    Ok(String::from_utf8_lossy(&r.bytes).into_owned())
+}

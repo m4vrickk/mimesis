@@ -1,0 +1,12 @@
+[package]
+name = "mimesis"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+boa_engine = "0.22.0"
+fontdue = "0.9.5"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif"] }
+rustybuzz = "0.20.1"
+ureq = "3.6.0"
+url = "2.5.9"

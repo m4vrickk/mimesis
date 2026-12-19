@@ -1,0 +1,25 @@
+<!doctype html><html><head><title>Mimesis test</title><style>
+body{font-family:sans-serif;background:#f4f1ea;margin:0}
+header{background:#1d2b3a;color:#fff;padding:20px 32px}
+header h1{margin:0;font-size:28px}
+nav a{color:#9fd3ff;margin-right:14px;font-size:14px}
+.wrap{max-width:760px;margin:24px auto;padding:0 16px}
+.card{background:#fff;border:1px solid #ddd;border-radius:8px;padding:16px;margin-bottom:16px}
+.row{display:flex;gap:12px}
+.row>div{flex:1;background:#e8f0fe;padding:12px;border-radius:6px}
+.row>div.wide{flex:2;background:#fde8e8}
+code{background:#eee;padding:1px 4px;border-radius:3px}
+ul li{margin:4px 0}
+.badge{display:inline-block;background:#2a7;color:#fff;padding:2px 8px;border-radius:10px;font-size:12px}
+.abs{position:relative;height:60px;background:#ddd}
+.abs span{position:absolute;right:8px;bottom:8px;background:#333;color:#fff;padding:4px 8px}
+</style></head><body>
+<header><h1>Mimesis</h1><nav><a href="#">Home</a><a href="#">Docs</a><a href="#">About</a></nav></header>
+<div class="wrap">
+<div class="card"><h2>Hello, engine</h2>
+<p>This paragraph is <b>bold</b>, <i>italic</i>, and has <code>inline code</code>. It wraps across several lines to exercise the inline formatting context and line breaking in our own layout engine.</p>
+<span class="badge">rust</span> <span class="badge">from scratch</span></div>
+<div class="card row"><div>one</div><div class="wide">two (flex 2)</div><div>three</div></div>
+<div class="card"><ul><li>First</li><li>Second <b>item</b></li><li>Third</li></ul><ol><li>Alpha</li><li>Beta</li></ol></div>
+<div class="card abs"><span>absolute</span></div>
+</div></body></html>
