@@ -82,6 +82,7 @@ impl FontSystem {
         if let Ok(d) = std::env::var("EMBER_FONT_DIR") {
             roots.push(d.into());
         }
+        let only = std::env::var("EMBER_FONT_ONLY").is_ok();
         for r in [
             "/usr/share/fonts",
             "/usr/local/share/fonts",
@@ -90,9 +91,11 @@ impl FontSystem {
             "/System/Library/Fonts",
             "C:\\Windows\\Fonts",
         ] {
-            roots.push(r.into());
+            if !only {
+                roots.push(r.into());
+            }
         }
-        if let Ok(home) = std::env::var("HOME") {
+        if let (false, Ok(home)) = (only, std::env::var("HOME")) {
             roots.push(Path::new(&home).join(".fonts"));
             roots.push(Path::new(&home).join(".local/share/fonts"));
         }
