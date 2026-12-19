@@ -26,7 +26,7 @@ impl Canvas {
     }
 
     #[inline]
-    fn blend(&mut self, x: i32, y: i32, c: Color, coverage: f32) {
+    pub fn blend(&mut self, x: i32, y: i32, c: Color, coverage: f32) {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
             return;
         }
@@ -138,6 +138,143 @@ impl Canvas {
                 self.blend(x, y, with_opacity(c, opacity), 1.0);
             }
         }
+    }
+
+    /// Copy `h` rows of `src` starting at `src_y` to (`dx`, `dy`); widths are clipped to the smaller canvas.
+    pub fn blit_rows(&mut self, src: &Canvas, src_y: i32, dx: i32, dy: i32, h: i32) {
+        let w = (src.w as i32).min(self.w as i32 - dx).max(0) as usize;
+        for row in 0..h {
+            let sy = src_y + row;
+            let ty = dy + row;
+            if sy < 0 || sy >= src.h as i32 || ty < 0 || ty >= self.h as i32 || dx < 0 {
+                continue;
+            }
+            let s0 = (sy as usize * src.w as usize) * 4;
+            let d0 = (ty as usize * self.w as usize + dx as usize) * 4;
+            self.data[d0..d0 + w * 4].copy_from_slice(&src.data[s0..s0 + w * 4]);
+        }
+    }
+
+    /// Antialiased line segment with round-ish caps.
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, c: Color) {
+        let half = thick / 2.0;
+        let (minx, maxx) = (x0.min(x1) - half - 1.0, x0.max(x1) + half + 1.0);
+        let (miny, maxy) = (y0.min(y1) - half - 1.0, y0.max(y1) + half + 1.0);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        for y in (miny.floor() as i32).max(0)..(maxy.ceil() as i32).min(self.h as i32) {
+            for x in (minx.floor() as i32).max(0)..(maxx.ceil() as i32).min(self.w as i32) {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let t = (((px - x0) * dx + (py - y0) * dy) / len2).clamp(0.0, 1.0);
+                let (cx, cy) = (x0 + t * dx, y0 + t * dy);
+                let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                self.blend(x, y, c, (half + 0.5 - d).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    pub fn disc(&mut self, cx: f32, cy: f32, r: f32, c: Color) {
+        for y in ((cy - r - 1.0).floor() as i32).max(0)..((cy + r + 1.0).ceil() as i32).min(self.h as i32) {
+            for x in ((cx - r - 1.0).floor() as i32).max(0)..((cx + r + 1.0).ceil() as i32).min(self.w as i32) {
+                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                self.blend(x, y, c, (r + 0.5 - d).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    /// Polyline arc around (cx, cy) from angle `a0` to `a1` (radians).
+    pub fn arc(&mut self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, thick: f32, c: Color) {
+        let steps = 24;
+        let mut prev = (cx + r * a0.cos(), cy + r * a0.sin());
+        for i in 1..=steps {
+            let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+            let p = (cx + r * a.cos(), cy + r * a.sin());
+            self.line(prev.0, prev.1, p.0, p.1, thick, c);
+            prev = p;
+        }
+    }
+
+    /// Filled polygon (even-odd), 4x4 supersampled.
+    pub fn polygon(&mut self, pts: &[(f32, f32)], c: Color) {
+        if pts.len() < 3 {
+            return;
+        }
+        let minx = pts.iter().map(|p| p.0).fold(f32::MAX, f32::min).floor() as i32;
+        let maxx = pts.iter().map(|p| p.0).fold(f32::MIN, f32::max).ceil() as i32;
+        let miny = pts.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor() as i32;
+        let maxy = pts.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil() as i32;
+        for y in miny.max(0)..maxy.min(self.h as i32) {
+            for x in minx.max(0)..maxx.min(self.w as i32) {
+                let mut hit = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let (px, py) = (x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
+                        let mut inside = false;
+                        let mut j = pts.len() - 1;
+                        for i in 0..pts.len() {
+                            let (a, b) = (pts[i], pts[j]);
+                            if (a.1 > py) != (b.1 > py) && px < (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0 {
+                                inside = !inside;
+                            }
+                            j = i;
+                        }
+                        hit += inside as u32;
+                    }
+                }
+                if hit > 0 {
+                    self.blend(x, y, c, hit as f32 / 16.0);
+                }
+            }
+        }
+    }
+
+    /// Draw single-line text. `baseline` is the y of the text baseline. Returns the drawn width.
+    /// If `max_w` is set and the text is wider, it is truncated with an ellipsis.
+    pub fn draw_text(&mut self, fonts: &FontSystem, text: &str, x: f32, baseline: f32, px: f32, color: Color, bold: bool, max_w: Option<f32>) -> f32 {
+        let font = fonts.pick("sans-serif", if bold { 700 } else { 400 }, false);
+        let mut shown: String = text.chars().filter(|c| !c.is_control()).collect();
+        let mut run = fonts.shape(font, &shown, px, 0.0);
+        if let Some(mw) = max_w {
+            if run.width > mw {
+                let mut chars: Vec<char> = shown.chars().collect();
+                while !chars.is_empty() {
+                    chars.pop();
+                    let cand: String = chars.iter().collect::<String>() + "…";
+                    let r = fonts.shape(font, &cand, px, 0.0);
+                    if r.width <= mw {
+                        shown = cand;
+                        run = r;
+                        break;
+                    }
+                }
+                if chars.is_empty() {
+                    return 0.0;
+                }
+            }
+        }
+        for g in &run.glyphs {
+            let bmp = fonts.rasterize(run.font, g.id, px);
+            let (m, cov) = (&bmp.0, &bmp.1);
+            if m.width == 0 || m.height == 0 {
+                continue;
+            }
+            let gx = (x + g.x + m.xmin as f32).round() as i32;
+            let gy = (baseline + g.y - m.ymin as f32 - m.height as f32).round() as i32;
+            for row in 0..m.height {
+                for col in 0..m.width {
+                    let a = cov[row * m.width + col];
+                    if a != 0 {
+                        self.blend(gx + col as i32, gy + row as i32, color, a as f32 / 255.0);
+                    }
+                }
+            }
+        }
+        run.width
+    }
+
+    pub fn text_width(fonts: &FontSystem, text: &str, px: f32, bold: bool) -> f32 {
+        let font = fonts.pick("sans-serif", if bold { 700 } else { 400 }, false);
+        fonts.shape(font, text, px, 0.0).width
     }
 
     pub fn save_png(&self, path: &str) -> Result<(), String> {

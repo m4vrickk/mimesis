@@ -49,6 +49,7 @@ pub struct TextFrag {
     pub run: Rc<ShapedRun>,
     pub px: f32,
     pub style: Rc<ComputedStyle>,
+    pub node: Option<NodeId>,
 }
 
 pub enum Frag {
@@ -192,7 +193,7 @@ struct PendingAbs {
 }
 
 enum InlineItem {
-    Text { text: String, style: Rc<ComputedStyle> },
+    Text { text: String, style: Rc<ComputedStyle>, node: Option<NodeId> },
     Open(Rc<ComputedStyle>),
     Close(Rc<ComputedStyle>),
     Br,
@@ -200,7 +201,7 @@ enum InlineItem {
 }
 
 enum Tok {
-    Word { text: String, style: Rc<ComputedStyle>, brk: bool },
+    Word { text: String, style: Rc<ComputedStyle>, brk: bool, node: Option<NodeId> },
     Space { style: Rc<ComputedStyle> },
     Newline,
     Atomic { node: NodeId, style: Rc<ComputedStyle> },
@@ -448,8 +449,9 @@ impl<'a> Layouter<'a> {
 
     fn replaced_content_size(&self, node: NodeId, s: &ComputedStyle, avail: f32) -> (f32, f32) {
         let el = self.dom.element(node).unwrap();
-        let attr_px = |n: &str| el.attr(n).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
-        let nat = self.res.node_images.get(&node).map(|i| (i.w as f32, i.h as f32));
+        let z = crate::style::zoom();
+        let attr_px = |n: &str| el.attr(n).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).map(|v| v * z);
+        let nat = self.res.node_images.get(&node).map(|i| (i.w as f32 * z, i.h as f32 * z));
         let mut w = s.width.resolve(avail);
         let mut h = s.height.resolve(self.cb_h.unwrap_or(0.0));
         if s.height.resolve(0.0).is_none() && !matches!(s.height, Length::Auto) && self.cb_h.is_none() {
@@ -474,8 +476,8 @@ impl<'a> Layouter<'a> {
                 Some((nw, nh)) => (nw, nh),
                 None => match el.tag.as_str() {
                     "img" => (0.0, 0.0),
-                    "audio" => (300.0, 32.0),
-                    _ => (300.0, 150.0),
+                    "audio" => (300.0 * z, 32.0 * z),
+                    _ => (300.0 * z, 150.0 * z),
                 },
             },
         };
@@ -613,7 +615,7 @@ impl<'a> Layouter<'a> {
                 }
                 let w = match &self.dom.nodes[k].data {
                     NodeData::Text(_) => {
-                        let items = vec![InlineItem::Text { text: self.dom.text_content(k), style: s.clone() }];
+                        let items = vec![InlineItem::Text { text: self.dom.text_content(k), style: s.clone(), node: None }];
                         self.inline_max(&items, s)
                     }
                     _ => self.outer_mc(k),
@@ -737,8 +739,10 @@ impl<'a> Layouter<'a> {
         self.cb_h = child_cb_h;
         self.cur_cw = content_w;
 
-        let collapse_top = self.collapsible_top(s);
-        let collapse_bottom = self.collapsible_bottom(s);
+        // The root element establishes a block formatting context: margins never collapse through it.
+        let is_root = self.dom.tag(node) == Some("html");
+        let collapse_top = self.collapsible_top(s) && !is_root;
+        let collapse_bottom = self.collapsible_bottom(s) && !is_root;
 
         let content_h_natural;
         if matches!(s.display, Display::Flex | Display::InlineFlex) {
@@ -1015,7 +1019,7 @@ impl<'a> Layouter<'a> {
             match &self.dom.nodes[n].data {
                 NodeData::Text(t) => {
                     let style = self.parent_style_of(n);
-                    out.push(InlineItem::Text { text: t.clone(), style });
+                    out.push(InlineItem::Text { text: t.clone(), style, node: Some(n) });
                 }
                 NodeData::Element(el) => match self.classify(n) {
                     Class::None => {}
@@ -1072,7 +1076,7 @@ impl<'a> Layouter<'a> {
         let mut prev_space = true;
         for item in items {
             match item {
-                InlineItem::Text { text, style } => {
+                InlineItem::Text { text, style, node } => {
                     let text = self.transform_text(text, style);
                     let ws = style.white_space;
                     let preserve = matches!(ws, WhiteSpace::Pre | WhiteSpace::PreWrap);
@@ -1080,7 +1084,7 @@ impl<'a> Layouter<'a> {
                     macro_rules! flush_word {
                         () => {
                             if !word.is_empty() {
-                                toks.push(Tok::Word { text: std::mem::take(&mut word), style: style.clone(), brk: prev_space });
+                                toks.push(Tok::Word { text: std::mem::take(&mut word), style: style.clone(), brk: prev_space, node: *node });
                                 prev_space = false;
                             }
                         };
@@ -1151,7 +1155,7 @@ impl<'a> Layouter<'a> {
             kind: PKind,
         }
         enum PKind {
-            Text { text: String, run: Rc<ShapedRun>, px: f32, style: Rc<ComputedStyle>, width: f32, space: bool, above: f32, below: f32 },
+            Text { text: String, run: Rc<ShapedRun>, px: f32, style: Rc<ComputedStyle>, width: f32, space: bool, above: f32, below: f32, node: Option<NodeId> },
             Atomic { b: Box<LayoutBox>, w: f32, above: f32, below: f32, ml: f32, mt: f32 },
             Spacer(f32),
         }
@@ -1159,6 +1163,7 @@ impl<'a> Layouter<'a> {
             style: Rc<ComputedStyle>,
             x0: f32,
             left_edge: bool,
+            has: bool,
         }
         struct Pending {
             x0: f32,
@@ -1194,9 +1199,12 @@ impl<'a> Layouter<'a> {
                 }
                 // close open spans for this line
                 for sp in spans.iter_mut() {
-                    line_decos.push(Pending { x0: sp.x0, x1: cur_x, style: sp.style.clone(), left: sp.left_edge, right: false });
+                    if sp.has {
+                        line_decos.push(Pending { x0: sp.x0, x1: cur_x, style: sp.style.clone(), left: sp.left_edge, right: false });
+                    }
                     sp.x0 = 0.0;
                     sp.left_edge = false;
+                    sp.has = false;
                 }
                 let mut above = strut_above;
                 let mut below = strut_below;
@@ -1225,8 +1233,8 @@ impl<'a> Layouter<'a> {
                 for f in cur.drain(..) {
                     let fx = x + off + f.x;
                     match f.kind {
-                        PKind::Text { text, run, px, style, width, space: _, .. } => {
-                            frags.push(Frag::Text(TextFrag { x: fx, baseline, width, text, run, px, style }));
+                        PKind::Text { text, run, px, style, width, space: _, node, .. } => {
+                            frags.push(Frag::Text(TextFrag { x: fx, baseline, width, text, run, px, style, node }));
                         }
                         PKind::Atomic { mut b, ml, mt, above: a, .. } => {
                             b.translate(fx + ml, baseline - a + mt);
@@ -1266,10 +1274,10 @@ impl<'a> Layouter<'a> {
                     let f = self.font_for(style);
                     let run = self.fonts.shape(f, " ", style.font_size, style.letter_spacing);
                     let (a, b) = self.line_metrics(style);
-                    cur.push(PFrag { x: cur_x, kind: PKind::Text { text: " ".into(), run: run.clone(), px: style.font_size, style: style.clone(), width: run.width, space: true, above: a, below: b } });
+                    cur.push(PFrag { x: cur_x, kind: PKind::Text { text: " ".into(), run: run.clone(), px: style.font_size, style: style.clone(), width: run.width, space: true, above: a, below: b, node: None } });
                     cur_x += run.width;
                 }
-                Tok::Word { text, style, brk } => {
+                Tok::Word { text, style, brk, node } => {
                     let f = self.font_for(style);
                     let run = self.fonts.shape(f, text, style.font_size, style.letter_spacing);
                     let w = run.width;
@@ -1278,16 +1286,19 @@ impl<'a> Layouter<'a> {
                         finish_line!();
                     }
                     let (a, b) = self.line_metrics(style);
-                    cur.push(PFrag { x: cur_x, kind: PKind::Text { text: text.clone(), run, px: style.font_size, style: style.clone(), width: w, space: false, above: a, below: b } });
+                    cur.push(PFrag { x: cur_x, kind: PKind::Text { text: text.clone(), run, px: style.font_size, style: style.clone(), width: w, space: false, above: a, below: b, node: *node } });
                     cur_x += w;
                     has_content = true;
+                    for sp in spans.iter_mut() {
+                        sp.has = true;
+                    }
                 }
                 Tok::Open(s) => {
                     let sp = s.margin_px(3, width) + s.padding_px(3, width) + s.border_width[3];
                     if sp != 0.0 {
                         cur.push(PFrag { x: cur_x, kind: PKind::Spacer(sp) });
                     }
-                    spans.push(Span { style: s.clone(), x0: cur_x + s.margin_px(3, width), left_edge: true });
+                    spans.push(Span { style: s.clone(), x0: cur_x + s.margin_px(3, width), left_edge: true, has: false });
                     cur_x += sp;
                 }
                 Tok::Close(s) => {
@@ -1297,7 +1308,7 @@ impl<'a> Layouter<'a> {
                         let span = spans.remove(pos);
                         let x1 = cur_x - s.margin_px(1, width);
                         let has_bg = span.style.background_color.a > 0 || span.style.border_width.iter().any(|&b| b > 0.0);
-                        if has_bg {
+                        if has_bg && span.has {
                             line_decos.push(Pending { x0: span.x0, x1, style: span.style.clone(), left: span.left_edge, right: true });
                         }
                     }
@@ -1329,6 +1340,9 @@ impl<'a> Layouter<'a> {
                     cur.push(PFrag { x: cur_x, kind: PKind::Atomic { b: Box::new(b), w: bw, above, below, ml, mt } });
                     cur_x += outer_w;
                     has_content = true;
+                    for sp in spans.iter_mut() {
+                        sp.has = true;
+                    }
                 }
             }
         }

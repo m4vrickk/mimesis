@@ -97,6 +97,24 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
     let a1s = arg_str(args, 1, ctx)?;
     let a2s = arg_str(args, 2, ctx)?;
     let a3s = arg_str(args, 3, ctx)?;
+    let a4s = arg_str(args, 4, ctx)?;
+    if op == "fetch" {
+        // args: method, url, "k:v\nk:v" headers, body
+        let base = with_host(|h| h.location.clone());
+        let url = match Url::parse(&base).and_then(|b| b.join(&a2s)) {
+            Ok(u) => u,
+            Err(e) => return Ok(s(format!("{{\"error\":{}}}", json_escape(&e.to_string())))),
+        };
+        let headers: Vec<(String, String)> = a3s.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).filter(|(k, _)| !k.is_empty()).collect();
+        let out = match net::request(&a1s.to_ascii_uppercase(), &url, &headers, a4s.as_bytes()) {
+            Ok(r) => {
+                let hs: Vec<String> = r.headers.iter().map(|(k, v)| format!("{}:{}", json_escape(&k.to_ascii_lowercase()), json_escape(v))).collect();
+                format!("{{\"status\":{},\"url\":{},\"headers\":{{{}}},\"body\":{}}}", r.status, json_escape(&r.url), hs.join(","), json_escape(&String::from_utf8_lossy(&r.body)))
+            }
+            Err(e) => format!("{{\"error\":{}}}", json_escape(&e)),
+        };
+        return Ok(s(out));
+    }
     let id = a1s.parse::<i64>().unwrap_or(-1);
     let valid = |dom: &Dom| id >= 0 && (id as usize) < dom.nodes.len();
     let uid = id.max(0) as usize;

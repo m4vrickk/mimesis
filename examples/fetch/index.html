@@ -1,0 +1,14 @@
+<!doctype html><html><head><title>fetch test</title><style>body{font-family:sans-serif;margin:24px} li{margin:4px 0} .ok{color:#1a7f37}</style></head>
+<body><h1>fetch and XHR</h1><ul id="out"></ul>
+<script>
+const out = document.getElementById('out');
+const add = (t) => { const li = document.createElement('li'); li.textContent = t; out.appendChild(li); };
+fetch('data.json').then(r => r.json()).then(d => add('fetch: ' + d.items.join(', ') + ' (count ' + d.count + ')'))
+  .catch(e => add('fetch failed: ' + e));
+fetch('data:text/plain,hello%20from%20data-url').then(r => r.text()).then(t => add('data url: ' + t + '; ok=true'));
+const x = new XMLHttpRequest();
+x.open('GET', 'data.json');
+x.onload = () => add('xhr status ' + x.status + ', ' + JSON.parse(x.responseText).items.length + ' items');
+x.send();
+fetch('nope.json').then(r => add('missing file status: ' + r.status)).catch(e => add('missing file rejected (expected for file://): ' + String(e.message).slice(0, 40)));
+</script></body></html>

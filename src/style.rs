@@ -271,6 +271,18 @@ impl ComputedStyle {
     }
 }
 
+thread_local! {
+    static ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Device scale: CSS px -> device px. Set before computing styles.
+pub fn set_zoom(z: f32) {
+    ZOOM.with(|c| c.set(z.clamp(0.25, 8.0)));
+}
+pub fn zoom() -> f32 {
+    ZOOM.with(|c| c.get())
+}
+
 #[derive(Clone, Copy)]
 pub struct StyleCtx {
     pub viewport_w: f32,
@@ -318,16 +330,16 @@ fn parse_length(value: &str, lc: &LenCtx) -> Option<Length> {
     let (n, unit) = parse_number_unit(&v)?;
     Some(match unit {
         "" if n == 0.0 => Length::Px(0.0),
-        "px" => Length::Px(n),
+        "px" => Length::Px(n * zoom()),
         "%" => Length::Percent(n),
         "em" => Length::Px(n * lc.font_size),
         "rem" => Length::Px(n * lc.root_font_size),
         "ex" | "ch" => Length::Px(n * lc.font_size * 0.5),
-        "pt" => Length::Px(n * 96.0 / 72.0),
-        "pc" => Length::Px(n * 16.0),
-        "in" => Length::Px(n * 96.0),
-        "cm" => Length::Px(n * 96.0 / 2.54),
-        "mm" => Length::Px(n * 96.0 / 25.4),
+        "pt" => Length::Px((n * 96.0 / 72.0) * zoom()),
+        "pc" => Length::Px((n * 16.0) * zoom()),
+        "in" => Length::Px((n * 96.0) * zoom()),
+        "cm" => Length::Px((n * 96.0 / 2.54) * zoom()),
+        "mm" => Length::Px((n * 96.0 / 25.4) * zoom()),
         "vw" => Length::Px(n * lc.vw / 100.0),
         "vh" | "dvh" | "svh" | "lvh" => Length::Px(n * lc.vh / 100.0),
         "vmin" => Length::Px(n * lc.vw.min(lc.vh) / 100.0),
@@ -430,13 +442,13 @@ fn eval_calc(expr: &str, lc: &LenCtx) -> Option<(f32, f32)> {
 fn parse_font_size(value: &str, parent: f32, lc: &LenCtx) -> Option<f32> {
     let v = value.trim().to_ascii_lowercase();
     Some(match v.as_str() {
-        "xx-small" => 9.0,
-        "x-small" => 10.0,
-        "small" => 13.0,
-        "medium" => 16.0,
-        "large" => 18.0,
-        "x-large" => 24.0,
-        "xx-large" => 32.0,
+        "xx-small" => 9.0 * zoom(),
+        "x-small" => 10.0 * zoom(),
+        "small" => 13.0 * zoom(),
+        "medium" => 16.0 * zoom(),
+        "large" => 18.0 * zoom(),
+        "x-large" => 24.0 * zoom(),
+        "xx-large" => 32.0 * zoom(),
         "smaller" => parent / 1.2,
         "larger" => parent * 1.2,
         _ => {
@@ -457,9 +469,9 @@ fn lc_copy(lc: &LenCtx) -> Box<LenCtx> {
 
 fn border_width_value(v: &str, lc: &LenCtx) -> Option<f32> {
     match v.trim() {
-        "thin" => Some(1.0),
-        "medium" => Some(3.0),
-        "thick" => Some(5.0),
+        "thin" => Some(1.0 * zoom()),
+        "medium" => Some(3.0 * zoom()),
+        "thick" => Some(5.0 * zoom()),
         other => match parse_length(other, lc)? {
             Length::Px(p) => Some(p.max(0.0)),
             _ => None,
@@ -941,8 +953,9 @@ pub fn compute_styles(dom: &Dom, ua: &Stylesheet, author: &[Stylesheet], ctx: St
     sheets.extend(author.iter().map(|s| (s, 1u8)));
     let index = RuleIndex::build(&sheets);
     let mut by_node: Vec<Option<ComputedStyle>> = vec![None; dom.nodes.len()];
-    let root_style = ComputedStyle::default();
-    compute_node(dom, DOCUMENT, &root_style, &index, ctx, 16.0, &mut by_node, 0);
+    let mut root_style = ComputedStyle::default();
+    root_style.font_size = 16.0 * zoom();
+    compute_node(dom, DOCUMENT, &root_style, &index, ctx, 16.0 * zoom(), &mut by_node, 0);
     Styles { by_node }
 }
 

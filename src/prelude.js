@@ -191,8 +191,55 @@
   g.matchMedia = (q) => ({ matches: false, media: q, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
   g.getComputedStyle = (el) => el.style;
   g.performance = { now: () => now };
-  g.fetch = () => Promise.reject(new Error('fetch is not implemented yet'));
-  g.XMLHttpRequest = function () { this.open = this.send = this.setRequestHeader = () => {}; };
+  class Headers {
+    constructor(init) { this.m = {}; if (init) for (const k in init) this.m[k.toLowerCase()] = String(init[k]); }
+    get(k) { const v = this.m[String(k).toLowerCase()]; return v === undefined ? null : v; }
+    has(k) { return String(k).toLowerCase() in this.m; }
+    set(k, v) { this.m[String(k).toLowerCase()] = String(v); }
+    append(k, v) { this.set(k, v); }
+    forEach(f) { for (const k in this.m) f(this.m[k], k, this); }
+    entries() { return Object.entries(this.m)[Symbol.iterator](); }
+  }
+  class Response {
+    constructor(body, init) { init = init || {}; this._b = body == null ? '' : String(body); this.status = init.status === undefined ? 200 : init.status; this.ok = this.status >= 200 && this.status < 300; this.statusText = init.statusText || ''; this.headers = new Headers(init.headers); this.url = init.url || ''; this.bodyUsed = false; }
+    text() { this.bodyUsed = true; return Promise.resolve(this._b); }
+    json() { this.bodyUsed = true; try { return Promise.resolve(JSON.parse(this._b)); } catch (e) { return Promise.reject(e); } }
+    clone() { return new Response(this._b, { status: this.status, headers: this.headers.m, url: this.url }); }
+  }
+  function rawFetch(method, url, headers, body) {
+    const hs = Object.keys(headers || {}).map((k) => k + ':' + headers[k]).join('\n');
+    return J(N('fetch', method, String(url), hs, body == null ? '' : String(body)));
+  }
+  g.Headers = Headers; g.Response = Response;
+  g.fetch = (input, init) => new Promise((resolve, reject) => {
+    init = init || {};
+    const url = typeof input === 'string' ? input : (input && (input.url || String(input)));
+    let headers = {};
+    if (init.headers) { if (init.headers instanceof Headers) headers = init.headers.m; else for (const k in init.headers) headers[k] = init.headers[k]; }
+    const r = rawFetch((init.method || 'GET').toUpperCase(), url, headers, init.body);
+    if (r.error) { reject(new TypeError('Failed to fetch: ' + r.error)); return; }
+    resolve(new Response(r.body, { status: r.status, headers: r.headers, url: r.url }));
+  });
+  g.XMLHttpRequest = class XMLHttpRequest extends EventTarget {
+    constructor() { super(); this.readyState = 0; this.status = 0; this.responseText = ''; this.response = ''; this.responseType = ''; this._h = {}; this._rh = {}; }
+    open(m, u, async) { this._m = m; this._u = u; this._async = async !== false; this.readyState = 1; }
+    setRequestHeader(k, v) { this._h[k] = v; }
+    getResponseHeader(k) { const v = this._rh[String(k).toLowerCase()]; return v === undefined ? null : v; }
+    getAllResponseHeaders() { return Object.keys(this._rh).map((k) => k + ': ' + this._rh[k]).join('\r\n'); }
+    abort() {}
+    overrideMimeType() {}
+    _fire(t) { const ev = new Event(t); this.dispatchEvent(ev); }
+    send(body) {
+      const run = () => {
+        const r = rawFetch(this._m, this._u, this._h, body);
+        if (r.error) { this.readyState = 4; this._fire('readystatechange'); this._fire('error'); this._fire('loadend'); return; }
+        this.status = r.status; this.statusText = ''; this._rh = r.headers; this.responseText = r.body; this.responseURL = r.url;
+        try { this.response = this.responseType === 'json' ? JSON.parse(r.body) : r.body; } catch (e) { this.response = null; }
+        this.readyState = 4; this._fire('readystatechange'); this._fire('load'); this._fire('loadend');
+      };
+      if (this._async) g.setTimeout(run, 0); else run();
+    }
+  };
   g.MutationObserver = g.IntersectionObserver = g.ResizeObserver = class { observe() {} disconnect() {} unobserve() {} takeRecords() { return []; } };
   for (const n of ['HTMLIFrameElement','HTMLInputElement','HTMLTextAreaElement','HTMLSelectElement','HTMLAnchorElement','HTMLCanvasElement','HTMLImageElement','HTMLFormElement','HTMLButtonElement','HTMLOptionElement','HTMLTemplateElement','HTMLScriptElement','SVGElement','DocumentFragment','Comment','ShadowRoot','Window','Document','MessageChannel_unused']) { if (!g[n]) g[n] = class extends Element {}; }
   g.Document = class {}; g.Window = class {};

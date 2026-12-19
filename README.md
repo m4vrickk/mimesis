@@ -1,49 +1,80 @@
-# Mimesis
+# Mimesis engine and Mimi browser
 
-A browser **engine** written from scratch in Rust: no Chromium, no WebKit, no Gecko, no webview.
-Not a browser UI. It loads a page, runs its scripts, lays it out and paints it to a PNG.
+**Mimesis** is a browser engine written from scratch in Rust: no Chromium, WebKit, Gecko or webview.
+**Mimi** is a small browser app on top of it for Windows and Android (and Linux/macOS for development).
+The app's tabs, toolbar and menus are drawn by the engine's own rasterizer, so one UI codebase serves every platform.
 
 ```
-cargo run --release -- examples/hello.html -o out.png
-cargo run --release -- about:compat -o compat.png
-cargo run --release -- "5 km to mi"        # omnibox: calculator / conversion / search
-cargo run --release -- https://example.com --net-log --dump-layout
+cargo run --release --features desktop --bin mimi          # the browser app
+cargo run --release -- examples/hello.html -o out.png      # render a page to PNG
+cargo run --release -- "5 km to mi"                        # omnibox from the CLI
+cargo test                                                 # 34+ tests, including headless UI tests
+cargo run --example ui_shot -- .                           # headless screenshots of the app UI
 ```
 
-## What is implemented
+## Getting the apps
+
+CI (`.github/workflows/build.yml`) builds both on every push:
+
+- **Windows:** artifact `Mimi-windows` (`Mimi.exe`, single file).
+- **Android:** artifact `Mimi-android` (`Mimi.apk`, debug-signed, sideload it). Built with `cargo-apk`.
+
+The Windows and Android pipelines have **not been run yet**: the sandbox this was written in has neither toolchain.
+The engine, the app logic and the desktop shell compile and are tested on Linux; expect to fix small build-system issues on the first CI run.
+
+## Using Mimi
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+T / Ctrl+W / Ctrl+Shift+T | new tab / close tab / reopen closed tab |
+| Ctrl+L | focus address bar (type a URL, a search, `12*(3+4)` or `5 km to mi`) |
+| Ctrl+F | find in page (Enter / Shift+Enter: next / previous) |
+| Ctrl+D | bookmark |
+| Ctrl+B / Ctrl+H | bookmarks / history pages |
+| Ctrl + / - / 0 | per-site zoom |
+| Alt+Left / Alt+Right, F5 | back / forward, reload |
+| Ctrl+Tab | next tab |
+
+Search shortcuts: `g`, `ddg`, `w`, `gh`, `mdn`, `yt`, `maps` followed by a query. Profiles: `mimi --profile work`.
+Touch: drag to scroll, tap to follow links.
+Data lives in `%APPDATA%\Mimi` (Windows), `~/.mimi` (Linux/macOS) or the app's private storage (Android).
+
+## What the engine implements
 
 | Stage | Status |
 |---|---|
-| Networking | `http(s)` (ureq + rustls, https-first), `file:`, `data:`, `view-source:`, `about:`; subresources: stylesheets, `@import`, scripts, images |
-| HTML parser | Tokenizer + tree builder: implied html/head/body, void and raw-text elements, implied end tags, entities. Not the full HTML5 algorithm (no adoption agency, no foster parenting) |
-| CSS | Parser, selectors (combinators, attributes, `:not`, `:nth-child`, ...), specificity, cascade with `!important`, inheritance, `var()`, `calc()`, `@media`, shorthands |
-| DOM | Arena tree; querySelector, innerHTML, attributes, events |
-| Layout | Block flow with margin collapsing, inline formatting and line breaking, flexbox (wrap, grow/shrink, align, justify, gap), relative/absolute/fixed positioning, replaced elements, list markers. **Missing:** grid, tables (approximated with flex), floats, transforms |
-| Text | HarfBuzz shaping via rustybuzz, glyph rasterization via fontdue, decorations. **Missing:** bidi, vertical text, per-script font fallback |
-| Paint | Display list, z-order, clipping, rounded rects and borders, opacity, images, background images. Software rasterizer |
-| JavaScript | Boa engine + DOM bridge (`src/prelude.js`): Document/Element/Text, events, timers, promises, `console`, `location`, `localStorage`, style proxy |
-| React | **React 18 runs** (hooks, effects, state updates): see `examples/react` |
+| Networking | `http(s)` (rustls with ring, https-first), `file:`, `data:`, `view-source:`, `about:`; stylesheets, `@import`, scripts, images; `fetch` and `XMLHttpRequest` |
+| HTML | Tokenizer + tree builder (implied tags, void/raw-text elements, entities). Not the full HTML5 algorithm |
+| CSS | Selectors, specificity, cascade, `!important`, inheritance, `var()`, `calc()`, `@media`, shorthands, DPI scaling |
+| Layout | Block flow with margin collapsing, inline layout and line breaking, flexbox, relative/absolute/fixed positioning, images, list markers. **Missing:** grid, real tables, floats, transforms |
+| Text | HarfBuzz shaping (rustybuzz), fontdue rasterization, decorations. **Missing:** bidi, vertical text, per-script fallback |
+| Paint | Display list, z-order, clipping, rounded rects, opacity, images, software raster |
+| JavaScript | Boa engine + DOM bridge. React 18 renders (hooks, effects, state) |
 
-## Not there yet (read before expecting Google Earth)
+## Honest limits
 
-Google Earth and Street View need **WebGL/WebGPU**, **WebAssembly**, `fetch`/XHR/WebSocket, Web Workers, canvas, a JIT-class JS engine and a real compositor.
-None of those exist here yet. Suggested order of attack toward that goal:
+- **Pages are static after load.** Scripts run once at load (plus timers, promises, `fetch`). Clicking, typing into forms and scrolling are not dispatched to the page's JavaScript yet, so React apps render but do not respond to input.
+- **Google Earth / Street View will not load.** They need WebGL/WebGPU, WebAssembly, Web Workers, canvas and a much faster JS engine. None exist here yet.
+- **Android text entry** goes through winit's NativeActivity, whose soft-keyboard support is limited. Hardware keyboards work; a proper IME bridge (GameActivity or Kotlin glue) is the next step there.
+- The window shell was compiled but not run (no display in the dev sandbox); the app logic behind it is tested headlessly.
+- Live HTTP(S) fetching was not exercised (the dev sandbox blocks outside hosts).
+- No cookies, caching, HTTP/2, service workers, extensions or sync.
 
-1. `fetch` + XHR + cookies (so SPAs can load data)
-2. `<canvas>` 2D, then a software WebGL 1 on top of the existing rasterizer
-3. WebAssembly (e.g. integrate `wasmi` or `wasmtime`)
-4. Web Workers, `MessageChannel`, `requestAnimationFrame` loop with real frame pacing
-5. CSS grid, tables, floats, transforms, then incremental layout
-6. Interactive windowing (winit + a GPU surface) and input events
+## Roadmap toward real-world sites
+
+1. Persistent JS context + event dispatch (click, input, scroll), `<form>` controls, `localStorage` persistence, cookies
+2. CSS grid, tables, floats, transforms; incremental layout
+3. `<canvas>` 2D, then software WebGL 1; WebAssembly (e.g. wasmi); Web Workers
+4. GPU presentation and compositing; faster JS (JIT-class engine)
 
 ## Feature tracking
 
-`FEATURES.md` / `about:compat` track a 199-item browser feature list with honest status (implemented / partial / planned).
-Most of it is browser-product surface (tabs, profiles, sync) rather than engine work.
-Source of truth: `src/features.txt`; regenerate the table with `mimesis --features-md > FEATURES.md`.
+`FEATURES.md` and `about:compat` track a 199-item feature list with honest status
+(38 implemented, 28 partial, 133 planned). Source of truth: `src/features.txt`;
+regenerate with `mimesis --features-md > FEATURES.md`.
 
-## Development
+## Layout of the code
 
-```
-cargo test
-```
+`dom` `html` `css` `style` `layout` `font` `paint` `page` (engine) ·
+`js` + `prelude.js` (JavaScript) · `net` · `omnibox` `reader` `about` `features` (browser features) ·
+`browser` (tabs/history/bookmarks/sessions/profiles, pure logic) · `ui` (app chrome) · `shell` (winit/softbuffer).

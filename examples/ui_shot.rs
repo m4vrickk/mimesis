@@ -1,0 +1,38 @@
+//! Headless screenshots of the Mimi UI: cargo run --example ui_shot -- <out_dir>
+use mimesis::ui::*;
+
+fn ctrl() -> Mods { Mods { ctrl: true, ..Mods::default() } }
+
+fn main() {
+    let out = std::env::args().nth(1).unwrap_or(".".into());
+    let dir = std::env::temp_dir().join("mimi-shot");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Desktop
+    let mut app = App::new(Some(dir.clone()), "shot", 1100, 700, 1.0);
+    app.go(&std::fs::canonicalize("examples/hello.html").unwrap().to_string_lossy());
+    app.wait_idle(30000);
+    app.handle(Input::Char { c: 't', mods: ctrl() });
+    app.go("about:compat");
+    app.wait_idle(30000);
+    app.handle(Input::Char { c: 't', mods: ctrl() });
+    app.go("about:version");
+    app.wait_idle(30000);
+    app.handle(Input::Char { c: 'd', mods: ctrl() }); // bookmark it
+    app.browser.activate(0);
+    app.handle(Input::Char { c: 'f', mods: ctrl() });
+    for c in "engine".chars() { app.handle(Input::Char { c, mods: Mods::default() }); }
+    app.render().save_png(&format!("{}/desktop.png", out)).unwrap();
+
+    app.handle(Input::Key { key: Key::Escape, mods: Mods::default() });
+    app.handle(Input::Char { c: 'l', mods: ctrl() });
+    for c in "12*(3+4)".chars() { app.handle(Input::Char { c, mods: Mods::default() }); }
+    app.render().save_png(&format!("{}/omnibox.png", out)).unwrap();
+
+    // Phone: 360x780 dp at 2.5x
+    let mut ph = App::new(Some(dir.join("phone")), "phone", 900, 1950, 2.5);
+    ph.go(&std::fs::canonicalize("examples/hello.html").unwrap().to_string_lossy());
+    ph.wait_idle(30000);
+    ph.render().save_png(&format!("{}/phone.png", out)).unwrap();
+    println!("ok");
+}

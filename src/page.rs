@@ -20,11 +20,13 @@ pub struct RenderOptions {
     pub full_page: bool,
     pub dump_layout: bool,
     pub dump_dom: bool,
+    /// Device pixels per CSS pixel (DPI scale); `width`/`height` are in device pixels.
+    pub zoom: f32,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { width: 1024, height: 768, full_page: true, dump_layout: false, dump_dom: false }
+        RenderOptions { width: 1024, height: 768, full_page: true, dump_layout: false, dump_dom: false, zoom: 1.0 }
     }
 }
 
@@ -34,6 +36,67 @@ pub struct Rendered {
     pub log: Vec<String>,
     pub layout_dump: String,
     pub dom_html: String,
+    pub links: Vec<LinkRect>,
+    pub words: Vec<WordRect>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LinkRect {
+    pub rect: layout::Rect,
+    pub href: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct WordRect {
+    pub rect: layout::Rect,
+    pub text: String,
+}
+
+fn link_for(dom: &Dom, node: NodeId, base: &Url) -> Option<String> {
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        if let Some(el) = dom.element(n) {
+            if el.tag == "a" {
+                if let Some(h) = el.attr("href") {
+                    let h = h.trim();
+                    if h.is_empty() || h.to_ascii_lowercase().starts_with("javascript:") {
+                        return None;
+                    }
+                    return base.join(h).ok().map(|u| u.to_string());
+                }
+            }
+        }
+        cur = dom.parent(n);
+    }
+    None
+}
+
+fn collect_hits(dom: &Dom, base: &Url, b: &layout::LayoutBox, links: &mut Vec<LinkRect>, words: &mut Vec<WordRect>) {
+    if b.replaced != layout::Replaced::No {
+        if let Some(h) = b.node.and_then(|n| link_for(dom, n, base)) {
+            links.push(LinkRect { rect: b.border_rect, href: h });
+        }
+    }
+    for l in &b.lines {
+        for f in &l.frags {
+            match f {
+                layout::Frag::Text(t) => {
+                    if t.text.trim().is_empty() {
+                        continue;
+                    }
+                    let rect = layout::Rect { x: t.x, y: l.y, w: t.width, h: l.height };
+                    words.push(WordRect { rect, text: t.text.clone() });
+                    if let Some(h) = t.node.and_then(|n| link_for(dom, n, base)) {
+                        links.push(LinkRect { rect, href: h });
+                    }
+                }
+                layout::Frag::Atomic(ab) => collect_hits(dom, base, ab, links, words),
+            }
+        }
+    }
+    for c in b.children.iter().chain(b.abs_children.iter()) {
+        collect_hits(dom, base, c, links, words);
+    }
 }
 
 fn decode_image(bytes: &[u8]) -> Option<Rc<Image>> {
@@ -111,7 +174,9 @@ fn prepare_for_layout(dom: &mut Dom) {
 pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &FontSystem) -> Rendered {
     let mut log = vec![];
     let dom0 = html::parse(html_src);
-    let vp = (opts.width as f32, opts.height as f32);
+    style::set_zoom(opts.zoom);
+    let z = style::zoom();
+    let vp = (opts.width as f32 / z, opts.height as f32 / z);
     let res = crate::js::run_scripts(dom0, base, vp);
     log.extend(res.log);
     let dom0 = res.dom;
@@ -121,10 +186,13 @@ pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &Font
 
 pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>) -> Rendered {
     let dom_html = if opts.dump_dom { dom.serialize(0, true) } else { String::new() };
+    style::set_zoom(opts.zoom);
+    let z = style::zoom();
+    let css_vp = (opts.width as f32 / z, opts.height as f32 / z);
     let vp = (opts.width as f32, opts.height as f32);
-    let author = collect_sheets(&dom, base, vp, &mut log);
+    let author = collect_sheets(&dom, base, css_vp, &mut log);
     prepare_for_layout(&mut dom);
-    let ua = Stylesheet::parse(style::UA_CSS, vp);
+    let ua = Stylesheet::parse(style::UA_CSS, css_vp);
     let styles = style::compute_styles(&dom, &ua, &author, StyleCtx { viewport_w: vp.0, viewport_h: vp.1 });
 
     // images
@@ -187,5 +255,120 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         Some(r) => paint::paint(r, fonts, bg, w, h),
         None => Canvas::new(w, h, bg),
     };
-    Rendered { canvas, title, log, layout_dump, dom_html }
+    let (mut links, mut words) = (vec![], vec![]);
+    if let Some(r) = &root {
+        collect_hits(&dom, base, r, &mut links, &mut words);
+    }
+    Rendered { canvas, title, log, layout_dump, dom_html, links, words }
+}
+
+// ---------------------------------------------------------------------------
+// Target loading (shared by the CLI and the browser app)
+// ---------------------------------------------------------------------------
+
+pub struct Loaded {
+    /// The URL as it should appear in the address bar.
+    pub url: String,
+    pub rendered: Rendered,
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn message_page(title: &str, body: &str) -> String {
+    format!("<!doctype html><html><head><title>{t}</title><style>body{{font-family:sans-serif;margin:0;background:#f7f7f9;color:#1c1c28}}main{{max-width:640px;margin:80px auto;padding:0 24px}}h1{{font-size:26px}}.box{{background:#fff;border:1px solid #e0e2ea;border-radius:8px;padding:14px 18px}}</style></head><body><main><h1>{t}</h1><div class=box>{b}</div></main></body></html>", t = esc(title), b = body)
+}
+
+/// Resolve an address-bar string (URL, about:, view-source:, file path, calculation, search) and render it.
+/// Errors become a rendered error page rather than a failure, so the app always has something to show.
+pub fn load_target(target: &str, fonts: &FontSystem, opts: RenderOptions, reader_mode: bool) -> Loaded {
+    use crate::omnibox::{self, Resolved};
+    let target = target.trim();
+    let blank = Url::parse("about:blank").unwrap();
+
+    let (html, base, shown): (String, Url, String) = if crate::about::is_about(target) {
+        match crate::about::page(target, Some(fonts)) {
+            Some(p) => (p, blank, target.to_ascii_lowercase()),
+            None => (message_page("Unknown page", &format!("{} is not an internal page.", esc(target))), blank, target.to_string()),
+        }
+    } else if let Some(rest) = target.strip_prefix("view-source:") {
+        match Url::parse(rest).map_err(|e| e.to_string()).and_then(|u| net::fetch_text(&u).map(|t| (u, t))) {
+            Ok((u, src)) => (format!("<!doctype html><html><head><title>view-source:{}</title></head><body style='margin:12px'><pre style='font-size:12px;white-space:pre-wrap'>{}</pre></body></html>", esc(u.as_str()), esc(&src)), u, target.to_string()),
+            Err(e) => (message_page("This page can't be reached", &esc(&e)), blank, target.to_string()),
+        }
+    } else {
+        match omnibox::resolve(target) {
+            Resolved::Calc(v) => (message_page("Calculator", &format!("<b>{} = {}</b>", esc(target), esc(&v))), blank, target.to_string()),
+            Resolved::Convert(v) => (message_page("Conversion", &format!("<b>{}</b>", esc(&v))), blank, target.to_string()),
+            Resolved::Url(u) | Resolved::Search { url: u, .. } => {
+                if crate::about::is_about(&u) || u.starts_with("view-source:") {
+                    return load_target(&u, fonts, opts, reader_mode);
+                }
+                let cleaned = omnibox::clean_url(&u);
+                match Url::parse(&cleaned).map_err(|e| e.to_string()).and_then(|url| net::fetch_text(&url).map(|t| (url, t))) {
+                    Ok((url, text)) => (text, url.clone(), url.to_string()),
+                    Err(e) => (message_page("This page can't be reached", &format!("{}<br><br>Check the address or your connection.", esc(&e))), blank, cleaned),
+                }
+            }
+        }
+    };
+    let html = if reader_mode {
+        let dom = html::parse(&html);
+        match crate::reader::extract(&dom) {
+            Some(a) => crate::reader::render_page(&a),
+            None => html,
+        }
+    } else {
+        html
+    };
+    let rendered = render_html(&html, &base, opts, fonts);
+    Loaded { url: shown, rendered }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(html: &str, w: u32, zoom: f32) -> Rendered {
+        let fonts = FontSystem::load_system().expect("fonts");
+        let opts = RenderOptions { width: w, height: 600, zoom, ..RenderOptions::default() };
+        render_html(html, &Url::parse("https://site.test/dir/page.html").unwrap(), opts, &fonts)
+    }
+
+    #[test]
+    fn finds_links_and_resolves_urls() {
+        let r = render("<p>Go <a href='/next?x=1'>to next</a> or <a href='other.html'><img width=20 height=20></a></p>", 600, 1.0);
+        let hrefs: Vec<&str> = r.links.iter().map(|l| l.href.as_str()).collect();
+        assert!(hrefs.contains(&"https://site.test/next?x=1"), "{:?}", hrefs);
+        assert!(r.words.iter().any(|w| w.text == "Go"));
+    }
+
+    #[test]
+    fn root_margins_do_not_collapse_away() {
+        // body margin 8 collapses with p margin 16 -> content starts at y=16, not 0.
+        let r = render("<p><a href='x'>link</a></p>", 600, 1.0);
+        assert!((r.links[0].rect.y - 16.0).abs() < 0.6, "{}", r.links[0].rect.y);
+    }
+
+    #[test]
+    fn zoom_scales_layout() {
+        let a = render("<div style='width:100px;height:40px;background:#000'>x</div>", 400, 1.0);
+        let b = render("<div style='width:100px;height:40px;background:#000'>x</div>", 800, 2.0);
+        // At zoom 2 the same CSS box occupies twice the device pixels.
+        let first = |r: &Rendered| {
+            let w = r.canvas.w as usize;
+            let row = &r.canvas.data[(20 * 2 * if r.canvas.w == 800 { 1 } else { 0 } + 20) * w * 4..][..w * 4];
+            row.chunks(4).filter(|p| p[0] == 0 && p[1] == 0 && p[2] == 0).count()
+        };
+        let (n1, n2) = (first(&a), first(&b));
+        assert!(n1 >= 95 && n1 <= 101, "{}", n1);
+        assert!(n2 >= 190 && n2 <= 202, "{}", n2);
+    }
+}
+
+/// Render generated HTML (internal pages built from browser state) as if it were loaded from `shown_url`.
+pub fn load_html(html: &str, shown_url: &str, fonts: &FontSystem, opts: RenderOptions) -> Loaded {
+    let rendered = render_html(html, &Url::parse("about:blank").unwrap(), opts, fonts);
+    Loaded { url: shown_url.to_string(), rendered }
 }

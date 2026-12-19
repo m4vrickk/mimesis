@@ -23,6 +23,9 @@ thread_local! {
 pub fn set_user_agent(ua: &str) {
     UA.with(|u| *u.borrow_mut() = Some(ua.to_string()));
 }
+pub fn clear_user_agent() {
+    UA.with(|u| *u.borrow_mut() = None);
+}
 pub fn user_agent() -> String {
     UA.with(|u| u.borrow().clone()).unwrap_or_else(|| DEFAULT_USER_AGENT.to_string())
 }
@@ -113,7 +116,15 @@ fn fetch_inner(url: &Url, start: Instant) -> Result<Resource, String> {
     r
 }
 
+fn ensure_tls() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 fn fetch_raw(url: &Url) -> Result<Resource, String> {
+    ensure_tls();
     match url.scheme() {
         "file" => {
             let path = url.to_file_path().map_err(|_| "bad file url".to_string())?;
@@ -159,4 +170,49 @@ fn fetch_raw(url: &Url) -> Result<Resource, String> {
 pub fn fetch_text(url: &Url) -> Result<String, String> {
     let r = fetch(url)?;
     Ok(String::from_utf8_lossy(&r.bytes).into_owned())
+}
+
+pub struct Response {
+    pub status: u16,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// General request for `fetch()`/XHR: any method, non-2xx statuses are returned, not errors.
+pub fn request(method: &str, url: &Url, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+    let start = Instant::now();
+    let mut url = url.clone();
+    if url.scheme() == "http" && !is_local_host(&url) && UPGRADE.with(|u| *u.borrow()) {
+        let _ = url.set_scheme("https");
+    }
+    let result = request_inner(method, &url, headers, body);
+    match &result {
+        Ok(r) => record(&url, r.status.to_string(), r.body.len(), start),
+        Err(e) => record(&url, format!("ERR {}", e.chars().take(40).collect::<String>()), 0, start),
+    }
+    result
+}
+
+fn request_inner(method: &str, url: &Url, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+    match url.scheme() {
+        "http" | "https" => {
+            ensure_tls();
+            let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+            let mut b = ureq::http::Request::builder().method(method).uri(url.as_str()).header("User-Agent", user_agent());
+            for (k, v) in headers {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            let req = b.body(body.to_vec()).map_err(|e| e.to_string())?;
+            let mut resp = agent.run(req).map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let hs = resp.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string()))).collect();
+            let body = resp.body_mut().read_to_vec().map_err(|e| e.to_string())?;
+            Ok(Response { status, url: url.to_string(), headers: hs, body })
+        }
+        _ => {
+            let r = fetch_raw(url)?;
+            Ok(Response { status: 200, url: url.to_string(), headers: vec![("content-type".into(), r.content_type)], body: r.bytes })
+        }
+    }
 }

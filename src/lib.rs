@@ -13,3 +13,7 @@ pub mod features;
 pub mod inspect;
 pub mod omnibox;
 pub mod reader;
+pub mod browser;
+pub mod ui;
+#[cfg(feature = "desktop")]
+pub mod shell;

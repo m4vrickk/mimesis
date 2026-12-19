@@ -1,0 +1,1134 @@
+//! The Mimi browser application: chrome (tabs, toolbar, find bar, menu) drawn by the engine's own
+//! rasterizer, input handling and background page loading. Platform shells only forward input
+//! events and present the pixel buffer, so Windows, Linux and Android share this code.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
+
+use crate::about::{esc, wrap};
+use crate::browser::{self, Browser, Profile};
+use crate::css::Color;
+use crate::font::FontSystem;
+use crate::layout::Rect;
+use crate::omnibox::{self, Resolved};
+use crate::page::{self, Loaded, RenderOptions, Rendered};
+use crate::paint::Canvas;
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Key {
+    Enter,
+    Backspace,
+    Delete,
+    Escape,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    F5,
+}
+
+#[derive(Clone, Debug)]
+pub enum Input {
+    Resize { w: u32, h: u32, scale: f32 },
+    Click { x: f32, y: f32, mods: Mods, middle: bool },
+    Wheel { dy: f32 },
+    Key { key: Key, mods: Mods },
+    /// Text typed, or a shortcut letter when `mods.ctrl` is set (always lowercase).
+    Char { c: char, mods: Mods },
+    Paste(String),
+}
+
+// ---------------------------------------------------------------------------
+// Background page loading
+// ---------------------------------------------------------------------------
+
+enum Source {
+    Target(String),
+    Html { html: String, url: String },
+}
+
+struct Request {
+    tab_id: u64,
+    seq: u64,
+    source: Source,
+    opts: RenderOptions,
+    reader: bool,
+    user_agent: Option<String>,
+}
+
+struct Response {
+    tab_id: u64,
+    seq: u64,
+    loaded: Loaded,
+}
+
+fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
+    thread::spawn(move || {
+        let fonts = match FontSystem::load_system() {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        while let Ok(req) = rx.recv() {
+            match &req.user_agent {
+                Some(ua) => crate::net::set_user_agent(ua),
+                None => crate::net::clear_user_agent(),
+            }
+            let loaded = match req.source {
+                Source::Target(t) => page::load_target(&t, &fonts, req.opts, req.reader),
+                Source::Html { html, url } => page::load_html(&html, &url, &fonts, req.opts),
+            };
+            if tx.send(Response { tab_id: req.tab_id, seq: req.seq, loaded }).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+struct PageView {
+    rendered: Rendered,
+}
+
+// ---------------------------------------------------------------------------
+// Theme
+// ---------------------------------------------------------------------------
+
+const BG: Color = Color { r: 222, g: 225, b: 232, a: 255 };
+const TOOLBAR: Color = Color { r: 247, g: 248, b: 250, a: 255 };
+const TEXT: Color = Color { r: 28, g: 28, b: 40, a: 255 };
+const MUTED: Color = Color { r: 110, g: 115, b: 135, a: 255 };
+const ACCENT: Color = Color { r: 59, g: 108, b: 246, a: 255 };
+const FIELD: Color = Color { r: 233, g: 236, b: 243, a: 255 };
+const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
+const BORDER: Color = Color { r: 205, g: 209, b: 220, a: 255 };
+const FIND_HIT: Color = Color { r: 255, g: 213, b: 0, a: 110 };
+const FIND_CUR: Color = Color { r: 255, g: 140, b: 0, a: 150 };
+
+struct FindState {
+    query: String,
+    matches: Vec<Rect>,
+    cur: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    Page,
+    Address,
+    Find,
+}
+
+const MENU_ITEMS: &[&str] = &["New tab", "Reopen closed tab", "Bookmarks", "History", "Session and closed tabs", "Find in page", "Reader mode", "Zoom in", "Zoom out", "Close duplicate tabs", "Settings", "About Mimi"];
+
+pub struct App {
+    pub browser: Browser,
+    profile: Profile,
+    fonts: FontSystem,
+    tx: Sender<Request>,
+    rx: Receiver<Response>,
+    pages: HashMap<u64, PageView>,
+    /// Most recently used tab ids, newest first (older pages are discarded to save memory).
+    mru: Vec<u64>,
+    pending: HashMap<u64, u64>,
+    seq: u64,
+    pub w: u32,
+    pub h: u32,
+    scale: f32,
+    focus: Focus,
+    addr: String,
+    /// The whole address text is selected: the next typed character replaces it.
+    addr_sel: bool,
+    sugg: Vec<(String, String)>,
+    sugg_sel: Option<usize>,
+    find: Option<FindState>,
+    menu_open: bool,
+    last_size_requested: (u32, u32),
+}
+
+impl App {
+    pub fn new(data_dir: Option<PathBuf>, profile_name: &str, w: u32, h: u32, scale: f32) -> App {
+        let base = data_dir.unwrap_or_else(browser::default_data_dir);
+        let profile = Profile::open(&base, profile_name);
+        let browser = profile.load();
+        let (req_tx, req_rx) = channel();
+        let (resp_tx, resp_rx) = channel();
+        spawn_worker(req_rx, resp_tx);
+        let fonts = FontSystem::load_system().expect("no fonts available");
+        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, last_size_requested: (0, 0) };
+        app.load_active();
+        app
+    }
+
+    pub fn busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    // ---- geometry (all in device pixels) ----
+
+    fn s(&self) -> f32 {
+        self.scale
+    }
+    fn tab_h(&self) -> f32 {
+        36.0 * self.s()
+    }
+    fn bar_h(&self) -> f32 {
+        46.0 * self.s()
+    }
+    fn find_h(&self) -> f32 {
+        if self.find.is_some() { 36.0 * self.s() } else { 0.0 }
+    }
+    fn content_top(&self) -> f32 {
+        self.tab_h() + self.bar_h() + self.find_h()
+    }
+    fn viewport_h(&self) -> f32 {
+        (self.h as f32 - self.content_top()).max(1.0)
+    }
+
+    fn tab_rects(&self) -> Vec<Rect> {
+        let n = self.browser.tabs.len().max(1) as f32;
+        let s = self.s();
+        let avail = self.w as f32 - 44.0 * s - 6.0 * s;
+        let tw = (avail / n).clamp(72.0 * s, 220.0 * s);
+        (0..self.browser.tabs.len()).map(|i| Rect { x: 6.0 * s + i as f32 * tw, y: 5.0 * s, w: tw - 2.0 * s, h: self.tab_h() - 5.0 * s }).collect()
+    }
+    fn tab_close_rect(&self, t: Rect) -> Rect {
+        let s = self.s();
+        Rect { x: t.right() - 24.0 * s, y: t.y + (t.h - 18.0 * s) / 2.0, w: 18.0 * s, h: 18.0 * s }
+    }
+    fn newtab_rect(&self) -> Rect {
+        let s = self.s();
+        let end = self.tab_rects().last().map_or(6.0 * s, |r| r.right() + 2.0 * s);
+        Rect { x: end, y: 7.0 * s, w: 30.0 * s, h: 26.0 * s }
+    }
+    fn btn(&self, i: usize) -> Rect {
+        let s = self.s();
+        Rect { x: 8.0 * s + i as f32 * 38.0 * s, y: self.tab_h() + 5.0 * s, w: 34.0 * s, h: 34.0 * s }
+    }
+    fn addr_rect(&self) -> Rect {
+        let s = self.s();
+        let x = 8.0 * s + 3.0 * 38.0 * s + 4.0 * s;
+        let right = self.w as f32 - 8.0 * s - 76.0 * s;
+        Rect { x, y: self.tab_h() + 6.0 * s, w: (right - x).max(40.0), h: 32.0 * s }
+    }
+    fn star_rect(&self) -> Rect {
+        let s = self.s();
+        Rect { x: self.w as f32 - 8.0 * s - 72.0 * s, y: self.tab_h() + 5.0 * s, w: 34.0 * s, h: 34.0 * s }
+    }
+    fn menu_btn_rect(&self) -> Rect {
+        let s = self.s();
+        Rect { x: self.w as f32 - 8.0 * s - 34.0 * s, y: self.tab_h() + 5.0 * s, w: 34.0 * s, h: 34.0 * s }
+    }
+    fn menu_rect(&self) -> Rect {
+        let s = self.s();
+        let w = 240.0 * s;
+        Rect { x: (self.w as f32 - w - 8.0 * s).max(0.0), y: self.tab_h() + self.bar_h() - 2.0 * s, w, h: MENU_ITEMS.len() as f32 * 34.0 * s + 12.0 * s }
+    }
+    fn menu_item_rect(&self, i: usize) -> Rect {
+        let m = self.menu_rect();
+        let s = self.s();
+        Rect { x: m.x, y: m.y + 6.0 * s + i as f32 * 34.0 * s, w: m.w, h: 34.0 * s }
+    }
+    fn sugg_rect(&self, i: usize) -> Rect {
+        let a = self.addr_rect();
+        let s = self.s();
+        Rect { x: a.x, y: a.bottom() + 4.0 * s + i as f32 * 34.0 * s, w: a.w.max(280.0 * s), h: 34.0 * s }
+    }
+
+    fn inside(r: Rect, x: f32, y: f32) -> bool {
+        x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+    }
+
+    // ---- loading ----
+
+    fn site_for(&self, url: &str) -> browser::SiteSettings {
+        self.browser.site(&browser::host_of(url))
+    }
+
+    fn internal_html(&self, url: &str) -> Option<String> {
+        let b = &self.browser;
+        match url {
+            "about:bookmarks" => {
+                let mut body = String::new();
+                if b.bookmarks.is_empty() {
+                    body.push_str("<div class=box>No bookmarks yet. Press the star in the toolbar (Ctrl+D).</div>");
+                }
+                for bm in &b.bookmarks {
+                    let tags = bm.tags.iter().map(|t| format!("<span class='pill planned'>{}</span> ", esc(t))).collect::<String>();
+                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#667'>{u}</small> {tags}</div>", u = esc(&bm.url), t = esc(if bm.title.is_empty() { &bm.url } else { &bm.title }), tags = tags));
+                }
+                Some(wrap("Bookmarks", &format!("{} saved", b.bookmarks.len()), &body))
+            }
+            "about:history" => {
+                let mut body = String::new();
+                for e in b.search_history("", 200) {
+                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#667'>{u} &middot; {v} visit(s)</small></div>", u = esc(&e.url), t = esc(if e.title.is_empty() { &e.url } else { &e.title }), v = e.visits));
+                }
+                if body.is_empty() {
+                    body.push_str("<div class=box>Nothing here yet.</div>");
+                }
+                Some(wrap("History", "Most recent first", &body))
+            }
+            "about:sessionrestore" => {
+                let mut body = String::from("<h2>Open tabs</h2>");
+                for t in &b.tabs {
+                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a></div>", u = esc(t.url()), t = esc(&t.display_title())));
+                }
+                body.push_str("<h2>Recently closed</h2>");
+                if b.closed.is_empty() {
+                    body.push_str("<div class=box>No recently closed tabs.</div>");
+                }
+                for (i, c) in b.closed.iter().enumerate().rev() {
+                    let u = c.history.get(c.index).cloned().unwrap_or_default();
+                    body.push_str(&format!("<div class=box><a href=\"mimi:reopen/{i}\">{t}</a><br><small style='color:#667'>{u}</small></div>", i = i, t = esc(if c.title.is_empty() { &u } else { &c.title }), u = esc(&u)));
+                }
+                body.push_str(&format!("<h2>Export (Markdown)</h2><pre>{}</pre>", esc(&b.export_tabs_markdown())));
+                Some(wrap("Session", "Open tabs, recently closed tabs and an export of this session.", &body))
+            }
+            "about:permissions" | "about:site-data" => {
+                let mut body = String::new();
+                for (host, s) in &b.sites {
+                    let perms: Vec<String> = s.permissions.iter().map(|(k, v)| format!("{}: {}", esc(k), if *v { "allowed" } else { "blocked" })).collect();
+                    body.push_str(&format!("<div class=box><b>{}</b><br>zoom {:.0}% &middot; reader {} &middot; {}</div>", esc(host), s.zoom * 100.0, if s.reader { "on" } else { "off" }, if perms.is_empty() { "no permissions set".to_string() } else { perms.join(", ") }));
+                }
+                if body.is_empty() {
+                    body.push_str("<div class=box>No per-site settings yet. Zoom a page with Ctrl +/- to create one.</div>");
+                }
+                Some(wrap("Per-site settings", "Zoom, reader mode and permissions remembered for each site.", &body))
+            }
+            "about:profiles" => {
+                let base = self.profile.dir.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_default();
+                let list: String = Profile::list(&base).iter().map(|n| format!("<div class=box>{}{}</div>", esc(n), if *n == self.profile.name { " (current)" } else { "" })).collect();
+                Some(wrap("Profiles", "Each profile has its own tabs, bookmarks, history and site settings. Start with <code>mimi --profile NAME</code>.", &list))
+            }
+            _ => None,
+        }
+    }
+
+    fn page_opts(&self, url: &str) -> RenderOptions {
+        let site = self.site_for(url);
+        RenderOptions { width: self.w.max(64), height: self.viewport_h() as u32, full_page: true, dump_layout: false, dump_dom: false, zoom: self.scale * site.zoom }
+    }
+
+    fn load_active(&mut self) {
+        let tab = self.browser.tab().clone();
+        let url = tab.url().to_string();
+        self.addr = if url == browser::START_PAGE { String::new() } else { url.clone() };
+        self.seq += 1;
+        self.pending.insert(tab.id, self.seq);
+        self.browser.tab_mut().loading = true;
+        let site = self.site_for(&url);
+        let source = match self.internal_html(&url) {
+            Some(html) => Source::Html { html, url: url.clone() },
+            None => Source::Target(url.clone()),
+        };
+        let _ = self.tx.send(Request { tab_id: tab.id, seq: self.seq, source, opts: self.page_opts(&url), reader: tab.reader || site.reader, user_agent: site.user_agent });
+        self.last_size_requested = (self.w, self.h);
+    }
+
+    /// Navigate the active tab to whatever the user typed or clicked.
+    pub fn go(&mut self, input: &str) {
+        let input = input.trim();
+        if input.is_empty() {
+            return;
+        }
+        if let Some(rest) = input.strip_prefix("mimi:reopen/") {
+            if let Ok(i) = rest.parse::<usize>() {
+                if i < self.browser.closed.len() {
+                    let c = self.browser.closed.remove(i);
+                    self.browser.closed.push(c);
+                    self.browser.reopen_closed();
+                    self.after_tab_change();
+                }
+            }
+            return;
+        }
+        let target = match omnibox::resolve(input) {
+            Resolved::Url(u) => u,
+            Resolved::Search { url, .. } => url,
+            // Calculator and conversions are shown as a page keyed by the typed text.
+            Resolved::Calc(_) | Resolved::Convert(_) => input.to_string(),
+        };
+        self.browser.navigate(&target);
+        self.focus = Focus::Page;
+        self.sugg.clear();
+        self.load_active();
+        self.save();
+    }
+
+    fn after_tab_change(&mut self) {
+        self.find = None;
+        let id = self.browser.tab().id;
+        self.touch(id);
+        if self.pages.contains_key(&id) && self.pending.get(&id).is_none() {
+            let url = self.browser.tab().url().to_string();
+            self.addr = if url == browser::START_PAGE { String::new() } else { url };
+            // Re-render if the window size changed while this tab was in the background.
+            if self.last_size_requested != (self.w, self.h) {
+                self.load_active();
+            }
+        } else {
+            self.load_active();
+        }
+        self.save();
+    }
+
+    fn touch(&mut self, id: u64) {
+        self.mru.retain(|&x| x != id);
+        self.mru.insert(0, id);
+        // Automatic tab discarding: keep only the 4 most recently used pages in memory.
+        let keep: Vec<u64> = self.mru.iter().take(4).copied().collect();
+        self.pages.retain(|k, _| keep.contains(k));
+    }
+
+    pub fn save(&self) {
+        let _ = self.profile.save(&self.browser);
+    }
+
+    /// Apply finished page loads. Returns true if anything changed.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(r) = self.rx.try_recv() {
+            if self.pending.get(&r.tab_id) != Some(&r.seq) {
+                continue; // stale (superseded by a newer navigation)
+            }
+            self.pending.remove(&r.tab_id);
+            changed = true;
+            let title = r.loaded.rendered.title.clone();
+            if let Some(i) = self.browser.tabs.iter().position(|t| t.id == r.tab_id) {
+                let prev = self.browser.active;
+                self.browser.active = i;
+                self.browser.tab_mut().loading = false;
+                self.browser.replace_current(&r.loaded.url);
+                self.browser.record_visit(&r.loaded.url, &title);
+                self.browser.active = prev;
+                if i == prev {
+                    self.addr = if r.loaded.url == browser::START_PAGE { String::new() } else { r.loaded.url.clone() };
+                }
+            }
+            self.pages.insert(r.tab_id, PageView { rendered: r.loaded.rendered });
+            self.touch(r.tab_id);
+            if self.find.is_some() {
+                self.refresh_find();
+            }
+            self.clamp_scroll();
+            self.save();
+        }
+        changed
+    }
+
+    /// Block until all pending loads have finished (tests and headless use).
+    pub fn wait_idle(&mut self, timeout_ms: u64) {
+        let start = std::time::Instant::now();
+        while self.busy() && start.elapsed().as_millis() < timeout_ms as u128 {
+            self.pump();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.pump();
+    }
+
+    // ---- scrolling & find ----
+
+    fn page_height(&self) -> f32 {
+        self.pages.get(&self.browser.tab().id).map_or(0.0, |p| p.rendered.canvas.h as f32)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max = (self.page_height() - self.viewport_h()).max(0.0);
+        let t = self.browser.tab_mut();
+        t.scroll = t.scroll.clamp(0.0, max);
+    }
+
+    fn scroll_by(&mut self, dy: f32) {
+        self.browser.tab_mut().scroll += dy;
+        self.clamp_scroll();
+    }
+
+    fn refresh_find(&mut self) {
+        let id = self.browser.tab().id;
+        if let (Some(f), Some(p)) = (self.find.as_mut(), self.pages.get(&id)) {
+            f.matches = browser::find_in_page(&p.rendered.words, &f.query);
+            f.cur = f.cur.min(f.matches.len().saturating_sub(1));
+        }
+    }
+
+    fn find_step(&mut self, dir: i32) {
+        let n = self.find.as_ref().map_or(0, |f| f.matches.len());
+        if n == 0 {
+            return;
+        }
+        let f = self.find.as_mut().unwrap();
+        f.cur = (f.cur as i32 + dir).rem_euclid(n as i32) as usize;
+        let y = f.matches[f.cur].y;
+        let vh = self.viewport_h();
+        self.browser.tab_mut().scroll = (y - vh * 0.3).max(0.0);
+        self.clamp_scroll();
+    }
+
+    // ---- input ----
+
+    /// Returns true when the window needs to be redrawn.
+    pub fn handle(&mut self, input: Input) -> bool {
+        match input {
+            Input::Resize { w, h, scale } => {
+                let changed = (w, h) != (self.w, self.h) || (scale - self.scale).abs() > 0.01;
+                self.w = w.max(1);
+                self.h = h.max(1);
+                self.scale = scale.max(0.5);
+                if changed && self.pages.contains_key(&self.browser.tab().id) {
+                    let t = self.browser.tab().scroll;
+                    self.load_active();
+                    self.browser.tab_mut().scroll = t;
+                }
+                true
+            }
+            Input::Wheel { dy } => {
+                self.scroll_by(dy);
+                true
+            }
+            Input::Click { x, y, mods, middle } => self.click(x, y, mods, middle),
+            Input::Key { key, mods } => self.key(key, mods),
+            Input::Char { c, mods } => self.chr(c, mods),
+            Input::Paste(text) => {
+                let text = text.replace(['\n', '\r'], " ");
+                match self.focus {
+                    Focus::Address => {
+                        if self.addr_sel {
+                            self.addr.clear();
+                            self.addr_sel = false;
+                        }
+                        self.addr.push_str(&text);
+                        self.update_suggestions();
+                    }
+                    Focus::Find => {
+                        if let Some(f) = self.find.as_mut() {
+                            f.query.push_str(&text);
+                        }
+                        self.refresh_find();
+                    }
+                    Focus::Page => {}
+                }
+                true
+            }
+        }
+    }
+
+    fn click(&mut self, x: f32, y: f32, mods: Mods, middle: bool) -> bool {
+        // Menu popup
+        if self.menu_open {
+            self.menu_open = false;
+            for i in 0..MENU_ITEMS.len() {
+                if Self::inside(self.menu_item_rect(i), x, y) {
+                    self.menu_action(i);
+                    return true;
+                }
+            }
+            if !Self::inside(self.menu_btn_rect(), x, y) {
+                return true;
+            }
+            return true;
+        }
+        // Suggestions dropdown
+        if self.focus == Focus::Address {
+            for i in 0..self.sugg.len() {
+                if Self::inside(self.sugg_rect(i), x, y) {
+                    let t = self.sugg[i].1.clone();
+                    self.go(&t);
+                    return true;
+                }
+            }
+        }
+        // Tab strip
+        if y < self.tab_h() {
+            let rects = self.tab_rects();
+            for (i, r) in rects.iter().enumerate() {
+                if Self::inside(*r, x, y) {
+                    if middle || Self::inside(self.tab_close_rect(*r), x, y) {
+                        self.browser.close_tab(i);
+                    } else {
+                        self.browser.activate(i);
+                    }
+                    self.after_tab_change();
+                    return true;
+                }
+            }
+            if Self::inside(self.newtab_rect(), x, y) {
+                self.browser.new_tab(None);
+                self.after_tab_change();
+            }
+            return true;
+        }
+        // Toolbar
+        if y < self.tab_h() + self.bar_h() {
+            if Self::inside(self.btn(0), x, y) && self.browser.back() {
+                self.after_tab_change_reload();
+            } else if Self::inside(self.btn(1), x, y) && self.browser.forward() {
+                self.after_tab_change_reload();
+            } else if Self::inside(self.btn(2), x, y) {
+                self.load_active();
+            } else if Self::inside(self.addr_rect(), x, y) {
+                if self.focus != Focus::Address {
+                    self.addr_sel = true;
+                }
+                self.focus = Focus::Address;
+                self.update_suggestions();
+            } else if Self::inside(self.star_rect(), x, y) {
+                let (u, t) = (self.browser.tab().url().to_string(), self.browser.tab().title.clone());
+                self.browser.toggle_bookmark(&u, &t);
+                self.save();
+            } else if Self::inside(self.menu_btn_rect(), x, y) {
+                self.menu_open = true;
+            }
+            return true;
+        }
+        // Find bar
+        if self.find.is_some() && y < self.content_top() {
+            self.focus = Focus::Find;
+            return true;
+        }
+        // Page content
+        self.focus = Focus::Page;
+        self.sugg.clear();
+        let id = self.browser.tab().id;
+        let scroll = self.browser.tab().scroll;
+        let (px, py) = (x, y - self.content_top() + scroll);
+        let hit = self.pages.get(&id).and_then(|p| p.rendered.links.iter().rev().find(|l| Self::inside(l.rect, px, py)).map(|l| l.href.clone()));
+        if let Some(href) = hit {
+            let cur = self.browser.tab().url().to_string();
+            let strip = |u: &str| u.split('#').next().unwrap_or("").to_string();
+            if href.contains('#') && strip(&href) == strip(&cur) {
+                return true; // in-page anchor: scrolling to fragments is not implemented yet
+            }
+            if href.starts_with("mimi:") {
+                self.go(&href);
+            } else if mods.ctrl || middle {
+                self.browser.open_or_switch(&href);
+                self.after_tab_change();
+            } else {
+                self.go(&href);
+            }
+        }
+        true
+    }
+
+    fn after_tab_change_reload(&mut self) {
+        self.load_active();
+        self.save();
+    }
+
+    fn menu_action(&mut self, i: usize) {
+        match i {
+            0 => {
+                self.browser.new_tab(None);
+                self.after_tab_change();
+            }
+            1 => {
+                if self.browser.reopen_closed() {
+                    self.after_tab_change();
+                }
+            }
+            2 => self.go("about:bookmarks"),
+            3 => self.go("about:history"),
+            4 => self.go("about:sessionrestore"),
+            5 => self.open_find(),
+            6 => {
+                let r = !self.browser.tab().reader;
+                self.browser.tab_mut().reader = r;
+                self.load_active();
+            }
+            7 => self.zoom_step(1.1),
+            8 => self.zoom_step(1.0 / 1.1),
+            9 => {
+                self.browser.close_duplicates();
+                self.after_tab_change();
+            }
+            10 => self.go("about:config"),
+            11 => self.go("about:version"),
+            _ => {}
+        }
+    }
+
+    fn zoom_step(&mut self, f: f32) {
+        let host = browser::host_of(self.browser.tab().url());
+        let host = if host.is_empty() { "local".to_string() } else { host };
+        let s = self.browser.site_mut(&host);
+        s.zoom = (s.zoom * f).clamp(0.5, 3.0);
+        self.load_active();
+        self.save();
+    }
+
+    fn open_find(&mut self) {
+        if self.find.is_none() {
+            self.find = Some(FindState { query: String::new(), matches: vec![], cur: 0 });
+        }
+        self.focus = Focus::Find;
+    }
+
+    fn update_suggestions(&mut self) {
+        self.sugg.clear();
+        self.sugg_sel = None;
+        let q = self.addr.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        match omnibox::resolve(&q) {
+            Resolved::Calc(v) => self.sugg.push((format!("{} = {}", q, v), q.clone())),
+            Resolved::Convert(v) => self.sugg.push((v, q.clone())),
+            Resolved::Search { provider, url } => self.sugg.push((format!("Search {} for \"{}\"", provider, q), url)),
+            Resolved::Url(u) => self.sugg.push((format!("Go to {}", u), u)),
+        }
+        let mut seen = vec![];
+        for b in self.browser.search_bookmarks(&q).into_iter().take(2) {
+            seen.push(b.url.clone());
+            self.sugg.push((format!("Bookmark: {}", if b.title.is_empty() { &b.url } else { &b.title }), b.url.clone()));
+        }
+        for e in self.browser.search_history(&q, 4) {
+            if !seen.contains(&e.url) {
+                self.sugg.push((if e.title.is_empty() { e.url.clone() } else { format!("{}  —  {}", e.title, e.url) }, e.url.clone()));
+            }
+        }
+        self.sugg.truncate(6);
+    }
+
+    fn key(&mut self, key: Key, mods: Mods) -> bool {
+        if self.menu_open {
+            if key == Key::Escape {
+                self.menu_open = false;
+            }
+            return true;
+        }
+        if mods.alt {
+            match key {
+                Key::Left => {
+                    if self.browser.back() {
+                        self.after_tab_change_reload();
+                    }
+                    return true;
+                }
+                Key::Right => {
+                    if self.browser.forward() {
+                        self.after_tab_change_reload();
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match (self.focus, key) {
+            (Focus::Address, Key::Enter) => {
+                let t = match self.sugg_sel.and_then(|i| self.sugg.get(i)) {
+                    Some((_, target)) => target.clone(),
+                    None => self.addr.clone(),
+                };
+                self.go(&t);
+            }
+            (Focus::Address, Key::Backspace) => {
+                if self.addr_sel {
+                    self.addr.clear();
+                    self.addr_sel = false;
+                } else {
+                    self.addr.pop();
+                }
+                self.update_suggestions();
+            }
+            (Focus::Address, Key::Down) => {
+                if !self.sugg.is_empty() {
+                    self.sugg_sel = Some(self.sugg_sel.map_or(0, |i| (i + 1).min(self.sugg.len() - 1)));
+                }
+            }
+            (Focus::Address, Key::Up) => {
+                self.sugg_sel = match self.sugg_sel {
+                    Some(0) | None => None,
+                    Some(i) => Some(i - 1),
+                };
+            }
+            (Focus::Address, Key::Escape) => {
+                self.focus = Focus::Page;
+                self.sugg.clear();
+                self.addr = self.browser.tab().url().to_string();
+                if self.addr == browser::START_PAGE {
+                    self.addr.clear();
+                }
+            }
+            (Focus::Find, Key::Enter) => self.find_step(if mods.shift { -1 } else { 1 }),
+            (Focus::Find, Key::Backspace) => {
+                if let Some(f) = self.find.as_mut() {
+                    f.query.pop();
+                }
+                self.refresh_find();
+            }
+            (Focus::Find, Key::Escape) => {
+                self.find = None;
+                self.focus = Focus::Page;
+            }
+            (_, Key::F5) => self.load_active(),
+            (_, Key::Tab) if mods.ctrl => {
+                if mods.shift { self.browser.prev_tab() } else { self.browser.next_tab() }
+                self.after_tab_change();
+            }
+            (Focus::Page, Key::Down) => self.scroll_by(60.0 * self.s()),
+            (Focus::Page, Key::Up) => self.scroll_by(-60.0 * self.s()),
+            (Focus::Page, Key::PageDown) => self.scroll_by(self.viewport_h() * 0.9),
+            (Focus::Page, Key::PageUp) => self.scroll_by(-self.viewport_h() * 0.9),
+            (Focus::Page, Key::Home) => self.scroll_by(-1e9),
+            (Focus::Page, Key::End) => self.scroll_by(1e9),
+            (Focus::Page, Key::Escape) => {
+                self.find = None;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn chr(&mut self, c: char, mods: Mods) -> bool {
+        if mods.ctrl {
+            match c {
+                't' if mods.shift => {
+                    if self.browser.reopen_closed() {
+                        self.after_tab_change();
+                    }
+                }
+                't' => {
+                    self.browser.new_tab(None);
+                    self.after_tab_change();
+                    self.focus = Focus::Address;
+                    self.addr_sel = true;
+                }
+                'w' => {
+                    let i = self.browser.active;
+                    self.browser.close_tab(i);
+                    self.after_tab_change();
+                }
+                'l' => {
+                    self.focus = Focus::Address;
+                    self.addr_sel = true;
+                    self.update_suggestions();
+                }
+                'f' => self.open_find(),
+                'r' => self.load_active(),
+                'd' => {
+                    let (u, t) = (self.browser.tab().url().to_string(), self.browser.tab().title.clone());
+                    self.browser.toggle_bookmark(&u, &t);
+                    self.save();
+                }
+                'h' => self.go("about:history"),
+                'b' => self.go("about:bookmarks"),
+                '=' | '+' => self.zoom_step(1.1),
+                '-' => self.zoom_step(1.0 / 1.1),
+                '0' => {
+                    let host = browser::host_of(self.browser.tab().url());
+                    self.browser.site_mut(if host.is_empty() { "local" } else { &host }).zoom = 1.0;
+                    self.load_active();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if c.is_control() {
+            return false;
+        }
+        match self.focus {
+            Focus::Address => {
+                if self.addr_sel {
+                    self.addr.clear();
+                    self.addr_sel = false;
+                }
+                self.addr.push(c);
+                self.update_suggestions();
+            }
+            Focus::Find => {
+                if let Some(f) = self.find.as_mut() {
+                    f.query.push(c);
+                }
+                self.refresh_find();
+                self.find_step(0);
+            }
+            Focus::Page => {
+                if c == ' ' {
+                    self.scroll_by(self.viewport_h() * 0.9);
+                }
+            }
+        }
+        true
+    }
+
+    // ---- drawing ----
+
+    fn text_baseline(&self, cy: f32, px: f32) -> f32 {
+        let f = self.fonts.pick("sans-serif", 400, false);
+        let (asc, desc, _) = self.fonts.metrics(f, px);
+        cy + (asc - desc) / 2.0
+    }
+
+    fn label(&self, c: &mut Canvas, s: &str, x: f32, cy: f32, px: f32, color: Color, bold: bool, max_w: Option<f32>) -> f32 {
+        c.draw_text(&self.fonts, s, x, self.text_baseline(cy, px), px, color, bold, max_w)
+    }
+
+    /// Vector icons (no dependency on system fonts having the glyphs).
+    fn icon(&self, c: &mut Canvas, r: Rect, name: &str, color: Color) {
+        let s = self.s();
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let t = 2.0 * s;
+        match name {
+            "back" | "forward" => {
+                let d = if name == "back" { -1.0 } else { 1.0 };
+                c.line(cx - 7.0 * s * d, cy, cx + 7.0 * s * d, cy, t, color);
+                c.line(cx + 7.0 * s * d, cy, cx + 1.0 * s * d, cy - 6.0 * s, t, color);
+                c.line(cx + 7.0 * s * d, cy, cx + 1.0 * s * d, cy + 6.0 * s, t, color);
+            }
+            "reload" => {
+                c.arc(cx, cy, 7.0 * s, -0.6, 4.6, t, color);
+                let (ax, ay) = (cx + 7.0 * s * (-0.6f32).cos(), cy + 7.0 * s * (-0.6f32).sin());
+                c.polygon(&[(ax + 4.5 * s, ay - 1.0 * s), (ax - 2.0 * s, ay - 5.0 * s), (ax - 1.0 * s, ay + 3.0 * s)], color);
+            }
+            "star" | "star_on" => {
+                let mut pts = vec![];
+                for i in 0..10 {
+                    let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                    let rr = if i % 2 == 0 { 9.0 * s } else { 3.8 * s };
+                    pts.push((cx + rr * a.cos(), cy + 0.5 * s + rr * a.sin()));
+                }
+                if name == "star_on" {
+                    c.polygon(&pts, color);
+                } else {
+                    for i in 0..10 {
+                        let (a, b) = (pts[i], pts[(i + 1) % 10]);
+                        c.line(a.0, a.1, b.0, b.1, 1.6 * s, color);
+                    }
+                }
+            }
+            "menu" => {
+                for k in [-6.0, 0.0, 6.0] {
+                    c.disc(cx, cy + k * s, 1.9 * s, color);
+                }
+            }
+            "close" => {
+                let d = 4.5 * s;
+                c.line(cx - d, cy - d, cx + d, cy + d, 1.7 * s, color);
+                c.line(cx - d, cy + d, cx + d, cy - d, 1.7 * s, color);
+            }
+            "plus" => {
+                let d = 7.0 * s;
+                c.line(cx - d, cy, cx + d, cy, t, color);
+                c.line(cx, cy - d, cx, cy + d, t, color);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn render(&self) -> Canvas {
+        let s = self.s();
+        let mut c = Canvas::new(self.w, self.h, WHITE);
+        let top = self.content_top();
+
+        // page content
+        let tab = self.browser.tab();
+        let vh = self.viewport_h();
+        if let Some(p) = self.pages.get(&tab.id) {
+            c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: vh }, WHITE, None, 1.0);
+            c.blit_rows(&p.rendered.canvas, tab.scroll as i32, 0, top as i32, vh as i32);
+            // find highlights
+            if let Some(f) = &self.find {
+                let clip = Rect { x: 0.0, y: top, w: self.w as f32, h: vh };
+                for (i, m) in f.matches.iter().enumerate() {
+                    let r = Rect { x: m.x, y: m.y - tab.scroll + top, w: m.w, h: m.h };
+                    c.fill_rect(r, if i == f.cur { FIND_CUR } else { FIND_HIT }, Some(clip), 1.0);
+                }
+            }
+            // scrollbar
+            let total = p.rendered.canvas.h as f32;
+            if total > vh + 1.0 {
+                let th = (vh * vh / total).max(28.0 * s);
+                let ty = top + (vh - th) * (tab.scroll / (total - vh));
+                c.fill_rrect(Rect { x: self.w as f32 - 8.0 * s, y: ty, w: 5.0 * s, h: th }, 2.5 * s, Color { r: 0, g: 0, b: 0, a: 90 }, None, 1.0);
+            }
+        } else {
+            c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: vh }, WHITE, None, 1.0);
+            let msg = "Loading…";
+            let px = 16.0 * s;
+            let wd = Canvas::text_width(&self.fonts, msg, px, false);
+            self.label(&mut c, msg, (self.w as f32 - wd) / 2.0, top + vh / 2.0, px, MUTED, false, None);
+        }
+
+        // tab strip
+        c.fill_rect(Rect { x: 0.0, y: 0.0, w: self.w as f32, h: self.tab_h() }, BG, None, 1.0);
+        for (i, r) in self.tab_rects().iter().enumerate() {
+            let t = &self.browser.tabs[i];
+            let active = i == self.browser.active;
+            c.fill_rrect(Rect { x: r.x, y: r.y, w: r.w, h: r.h + 8.0 * s }, 8.0 * s, if active { TOOLBAR } else { Color { r: 232, g: 235, b: 241, a: 255 } }, None, 1.0);
+            let mut title = t.display_title();
+            if t.loading {
+                title = format!("… {}", title);
+            }
+            let cr = self.tab_close_rect(*r);
+            self.label(&mut c, &title, r.x + 10.0 * s, r.y + r.h / 2.0, 13.0 * s, if active { TEXT } else { MUTED }, false, Some(r.w - 40.0 * s));
+            self.icon(&mut c, cr, "close", MUTED);
+        }
+        self.icon(&mut c, self.newtab_rect(), "plus", TEXT);
+
+        // toolbar
+        c.fill_rect(Rect { x: 0.0, y: self.tab_h(), w: self.w as f32, h: self.bar_h() }, TOOLBAR, None, 1.0);
+        c.fill_rect(Rect { x: 0.0, y: self.tab_h() + self.bar_h() - 1.0, w: self.w as f32, h: 1.0 }, BORDER, None, 1.0);
+        self.icon(&mut c, self.btn(0), "back", if tab.can_back() { TEXT } else { BORDER });
+        self.icon(&mut c, self.btn(1), "forward", if tab.can_forward() { TEXT } else { BORDER });
+        self.icon(&mut c, self.btn(2), "reload", TEXT);
+        let a = self.addr_rect();
+        c.fill_rrect(a, a.h / 2.0, if self.focus == Focus::Address { WHITE } else { FIELD }, None, 1.0);
+        if self.focus == Focus::Address {
+            c.stroke_rrect(a, a.h / 2.0, [2.0 * s; 4], ACCENT, None, 1.0);
+        }
+        if self.focus == Focus::Address && self.addr_sel && !self.addr.is_empty() {
+            let wd = Canvas::text_width(&self.fonts, &self.addr, 14.0 * s, false).min(a.w - 28.0 * s);
+            c.fill_rect(Rect { x: a.x + 14.0 * s, y: a.y + 6.0 * s, w: wd, h: a.h - 12.0 * s }, Color { r: 180, g: 205, b: 255, a: 255 }, None, 1.0);
+        }
+        let shown = if self.focus == Focus::Address { if self.addr_sel { self.addr.clone() } else { format!("{}|", self.addr) } } else if self.addr.is_empty() { "Search or enter address".to_string() } else { self.addr.clone() };
+        let muted = self.focus != Focus::Address && self.addr.is_empty();
+        self.label(&mut c, &shown, a.x + 14.0 * s, a.y + a.h / 2.0, 14.0 * s, if muted { MUTED } else { TEXT }, false, Some(a.w - 28.0 * s));
+        let starred = self.browser.is_bookmarked(tab.url());
+        self.icon(&mut c, self.star_rect(), if starred { "star_on" } else { "star" }, if starred { ACCENT } else { TEXT });
+        self.icon(&mut c, self.menu_btn_rect(), "menu", TEXT);
+
+        // find bar
+        if let Some(f) = &self.find {
+            let y = self.tab_h() + self.bar_h();
+            c.fill_rect(Rect { x: 0.0, y, w: self.w as f32, h: self.find_h() }, TOOLBAR, None, 1.0);
+            let fr = Rect { x: 10.0 * s, y: y + 4.0 * s, w: 260.0 * s, h: 28.0 * s };
+            c.fill_rrect(fr, 6.0 * s, WHITE, None, 1.0);
+            c.stroke_rrect(fr, 6.0 * s, [1.0; 4], if self.focus == Focus::Find { ACCENT } else { BORDER }, None, 1.0);
+            self.label(&mut c, &format!("{}|", f.query), fr.x + 8.0 * s, fr.y + fr.h / 2.0, 14.0 * s, TEXT, false, Some(fr.w - 16.0 * s));
+            let info = if f.query.is_empty() { String::new() } else if f.matches.is_empty() { "No matches".to_string() } else { format!("{} of {}", f.cur + 1, f.matches.len()) };
+            self.label(&mut c, &info, fr.right() + 12.0 * s, y + self.find_h() / 2.0, 13.0 * s, MUTED, false, None);
+        }
+
+        // suggestions
+        if self.focus == Focus::Address && !self.sugg.is_empty() {
+            let first = self.sugg_rect(0);
+            c.fill_rrect(Rect { x: first.x - 1.0, y: first.y - 3.0 * s, w: first.w + 2.0, h: self.sugg.len() as f32 * 34.0 * s + 6.0 * s }, 8.0 * s, BORDER, None, 1.0);
+            c.fill_rrect(Rect { x: first.x, y: first.y - 2.0 * s, w: first.w, h: self.sugg.len() as f32 * 34.0 * s + 4.0 * s }, 8.0 * s, WHITE, None, 1.0);
+            for (i, (label, _)) in self.sugg.iter().enumerate() {
+                let r = self.sugg_rect(i);
+                if self.sugg_sel == Some(i) {
+                    c.fill_rect(r, Color { r: 228, g: 236, b: 255, a: 255 }, None, 1.0);
+                }
+                self.label(&mut c, label, r.x + 14.0 * s, r.y + r.h / 2.0, 14.0 * s, TEXT, i == 0 && label.contains('='), Some(r.w - 28.0 * s));
+            }
+        }
+
+        // menu
+        if self.menu_open {
+            let m = self.menu_rect();
+            c.fill_rrect(Rect { x: m.x - 1.0, y: m.y - 1.0, w: m.w + 2.0, h: m.h + 2.0 }, 8.0 * s, BORDER, None, 1.0);
+            c.fill_rrect(m, 8.0 * s, WHITE, None, 1.0);
+            for (i, name) in MENU_ITEMS.iter().enumerate() {
+                let r = self.menu_item_rect(i);
+                let label = if i == 6 { format!("Reader mode: {}", if tab.reader { "on" } else { "off" }) } else { name.to_string() };
+                self.label(&mut c, &label, r.x + 16.0 * s, r.y + r.h / 2.0, 14.0 * s, TEXT, false, None);
+            }
+        }
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_app(tag: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mimi-ui-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (App::new(Some(dir.clone()), "test", 900, 600, 1.0), dir)
+    }
+
+    #[test]
+    fn navigates_and_clicks_links() {
+        let (mut app, dir) = temp_app("nav");
+        let page = dir.join("a.html");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("b.html"), "<title>Page B</title><h1>Second</h1>").unwrap();
+        std::fs::write(&page, "<title>Page A</title><p><a href='b.html' style='font-size:30px'>Go to B</a></p>").unwrap();
+        app.wait_idle(20000);
+        app.go(page.to_str().unwrap());
+        app.wait_idle(20000);
+        assert_eq!(app.browser.tab().title, "Page A");
+        // click the link (it sits near the top-left of the content area)
+        let top = app.content_top();
+        app.handle(Input::Click { x: 40.0, y: top + 40.0, mods: Mods::default(), middle: false });
+        app.wait_idle(20000);
+        assert_eq!(app.browser.tab().title, "Page B");
+        assert!(app.browser.back());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tabs_find_and_bookmarks() {
+        let (mut app, dir) = temp_app("tabs");
+        app.go("about:version");
+        app.wait_idle(20000);
+        app.handle(Input::Char { c: 't', mods: Mods { ctrl: true, ..Mods::default() } });
+        app.go("about:compat");
+        app.wait_idle(20000);
+        assert_eq!(app.browser.tabs.len(), 2);
+        app.handle(Input::Char { c: 'f', mods: Mods { ctrl: true, ..Mods::default() } });
+        for ch in "webgpu".chars() {
+            app.handle(Input::Char { c: ch, mods: Mods::default() });
+        }
+        assert_eq!(app.find.as_ref().unwrap().matches.len(), 1);
+        app.handle(Input::Char { c: 'd', mods: Mods { ctrl: true, ..Mods::default() } });
+        assert!(app.browser.is_bookmarked("about:compat"));
+        app.handle(Input::Char { c: 'w', mods: Mods { ctrl: true, ..Mods::default() } });
+        assert_eq!(app.browser.tabs.len(), 1);
+        assert!(app.browser.reopen_closed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_survives_restart() {
+        let (mut app, dir) = temp_app("sess");
+        app.go("about:version");
+        app.wait_idle(20000);
+        app.save();
+        drop(app);
+        let app2 = App::new(Some(dir.clone()), "test", 900, 600, 1.0);
+        assert_eq!(app2.browser.tab().url(), "about:version");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focusing_address_selects_all_so_typing_replaces() {
+        let (mut app, dir) = temp_app("sel");
+        app.go("about:version");
+        app.wait_idle(20000);
+        app.handle(Input::Char { c: 'l', mods: Mods { ctrl: true, ..Mods::default() } });
+        for ch in "1+1".chars() {
+            app.handle(Input::Char { c: ch, mods: Mods::default() });
+        }
+        assert_eq!(app.addr, "1+1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omnibox_suggestions_include_calculator() {
+        let (mut app, dir) = temp_app("omni");
+        app.handle(Input::Char { c: 'l', mods: Mods { ctrl: true, ..Mods::default() } });
+        for ch in "12*(3+4)".chars() {
+            app.handle(Input::Char { c: ch, mods: Mods::default() });
+        }
+        assert_eq!(app.sugg[0].0, "12*(3+4) = 84");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,8 +1,8 @@
 # name|status|note   (status: done | partial | planned)
 Tab Groups with Independent Processes|planned|
 Vertical Tabs|planned|
-Per-Site Permissions|planned|
-Profiles|planned|
+Per-Site Permissions|partial|Per-host permission store + about:permissions; nothing requests permissions yet
+Profiles|done|--profile NAME: separate tabs, bookmarks, history and site settings; listed on about:profiles
 Native Split View|planned|
 Workspace Persistence|planned|
 Reader Mode|partial|Heuristic article extraction + clean template; `--reader` flag
@@ -22,8 +22,8 @@ Performance Profiler|planned|
 DOM Mutation Breakpoints|planned|
 Web Compatibility Dashboard|done|about:compat lists every feature and status
 Native Vertical Reading|planned|
-Per-Site Rendering Controls|planned|
-Advanced Find-in-Page|planned|
+Per-Site Rendering Controls|partial|Per-site zoom (Ctrl +/-), reader default and user agent
+Advanced Find-in-Page|partial|Live highlighting, phrases across words, next/previous, match count; no regex or whole-word
 Native Page Translation|planned|
 Tab Resource Monitor|planned|
 Integrated Accessibility Tree|planned|
@@ -37,7 +37,7 @@ about:processes|planned|
 about:flags|planned|
 about:settings|planned|
 about:downloads|planned|
-about:history|planned|
+about:history|done|Generated from live history data
 about:cache|planned|
 about:crashes|planned|
 about:networking|partial|Describes the networking stack
@@ -46,7 +46,7 @@ about:debugging|planned|
 about:devtools|planned|
 about:gpu|planned|
 about:policies|planned|
-about:profiles|planned|
+about:profiles|done|Lists profiles on disk
 about:serviceworkers|planned|
 about:telemetry|planned|
 about:unloads|planned|
@@ -58,7 +58,7 @@ about:home|done|Start page
 about:newtab|done|Start page
 about:welcome|done|Welcome page
 about:privatebrowsing|planned|
-about:sessionrestore|planned|
+about:sessionrestore|done|Open tabs, recently closed tabs, Markdown export
 about:logins|planned|
 about:sync|planned|
 about:addons|planned|
@@ -80,8 +80,8 @@ about:credits|partial|Dependency list
 about:buildconfig|partial|Package version and target triple
 about:config-export|planned|
 about:config-import|planned|
-about:permissions|planned|
-about:site-data|planned|
+about:permissions|done|Per-site zoom, reader mode and permissions
+about:site-data|partial|Shares the about:permissions view; no cookies or storage exist yet
 about:storage|planned|
 about:storage-usage|planned|
 about:security|planned|
@@ -116,34 +116,34 @@ about:graphics|planned|
 about:fonts|done|Fonts discovered and loaded by the font system
 about:color-management|planned|
 about:downloads-internals|planned|
-about:bookmarks|planned|
+about:bookmarks|done|Generated from live bookmark data
 about:readinglist|planned|
 about:shortcuts|done|Lists keyword shortcuts
 Tab Snoozing|planned|
-Automatic Tab Discarding|planned|
+Automatic Tab Discarding|partial|Only the 4 most recently used tabs keep their rendered page in memory
 Tab Audio Mixer|planned|
-Tab Search|planned|
-Tab Duplicate Detection|planned|
-Tab Activity Indicators|planned|
+Tab Search|partial|Search logic implemented (Browser::search_tabs); no tab-search UI yet
+Tab Duplicate Detection|done|Menu: Close duplicate tabs; opening an already-open page switches to it (URL-normalised)
+Tab Activity Indicators|partial|Loading marker on the tab title
 Tab Memory Limits|planned|
 Multi-Account Containers|planned|
 Temporary Containers|planned|
 Cookie Isolation|planned|
 Automatic Cookie Cleanup|planned|
-Site-Specific User Agents|planned|
+Site-Specific User Agents|partial|Applied per host on load; no UI to set it yet
 User-Agent Overrides|done|`--user-agent`
 Custom Protocol Handlers|planned|
 External Application Integration|planned|
 Native Download Manager|planned|
 Download Queue Management|planned|
 Download Acceleration|planned|
-Bookmark Tagging|planned|
-Bookmark Deduplication|planned|
-Smart Bookmark Search|planned|
+Bookmark Tagging|partial|Tags stored, shown on about:bookmarks and searchable with tag:name; no tag-editing UI yet
+Bookmark Deduplication|done|URL-normalised dedupe on add (strips tracking params and fragments); tags merge
+Smart Bookmark Search|partial|Title/URL/tag matching in the address-bar suggestions
 Bookmark Snapshots|planned|
-History Search Index|planned|
-Session Recovery|planned|
-Automatic Session Checkpoints|planned|
+History Search Index|partial|Ranked token search (title, URL, visit count, recency) behind address-bar suggestions
+Session Recovery|done|Tabs and history restored on startup
+Automatic Session Checkpoints|partial|Saved on every navigation and tab change; no timed or crash-triggered checkpoints
 Website Notification Center|planned|
 Global Media Controls|planned|
 Picture-in-Picture|planned|
@@ -174,8 +174,8 @@ Page Source Viewer|done|`view-source:` URLs
 DOM Tree Search|planned|
 JavaScript Console|partial|console.* captured and printed; no interactive console
 JavaScript Snippet Runner|planned|
-Responsive Design Mode|partial|Viewport via `-w`/`-H`; media queries evaluated
-Device Emulation|partial|Viewport + `--user-agent`; no touch or DPR
+Responsive Design Mode|partial|Resizable window + media queries; --zoom for DPI
+Device Emulation|partial|Window size, DPI zoom and --user-agent; no touch events
 Network Throttling|planned|
 Geolocation Emulation|planned|
 Touch Event Emulation|planned|
@@ -194,7 +194,7 @@ Search Suggestions|planned|
 Address Bar Calculator|done|Recursive-descent evaluator: + - * / ^ % and parentheses
 Address Bar Unit Conversion|done|Length, mass, volume, data size, temperature
 Keyword Search Shortcuts|done|`g`, `ddg`, `w`, `gh`, `mdn`, `yt`, `maps`
-Custom Start Page|planned|
-Recently Closed Tabs|planned|
-Tab Session Export|planned|
-Browser Data Import/Export|planned|
+Custom Start Page|partial|start_page setting in the data file (default about:home); no UI
+Recently Closed Tabs|done|Ctrl+Shift+T, menu, and list on about:sessionrestore
+Tab Session Export|done|Markdown export on about:sessionrestore
+Browser Data Import/Export|partial|Text export/import of bookmarks, history and site settings (API only, no file-picker UI)

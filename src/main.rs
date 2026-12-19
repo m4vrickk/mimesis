@@ -8,6 +8,7 @@ const HELP: &str = "usage: mimesis <url|file|about:page|search|calculation> [opt
 
   -o FILE            output PNG (default out.png)
   -w N / -H N        viewport width / height (default 1024x768)
+  --zoom F           device scale factor (2 = HiDPI / phone), width/height are device px
   --viewport-only    render only the viewport instead of the full page
   --reader           reader mode (extract main article)
   --user-agent UA    override the user agent
@@ -48,6 +49,7 @@ fn main() {
             "-w" => opts.width = next(&mut i).parse().unwrap_or(1024),
             "-H" => opts.height = next(&mut i).parse().unwrap_or(768),
             "--viewport-only" => opts.full_page = false,
+            "--zoom" => opts.zoom = next(&mut i).parse().unwrap_or(1.0),
             "--reader" => want_reader = true,
             "--user-agent" => net::set_user_agent(&next(&mut i)),
             "--no-https-upgrade" => net::set_https_upgrade(false),

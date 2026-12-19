@@ -44,15 +44,15 @@ pub struct FontSystem {
 }
 
 const CANDIDATES: &[(Kind, bool, bool, &[&str])] = &[
-    (Kind::Sans, false, false, &["LiberationSans-Regular.ttf", "DejaVuSans.ttf", "NotoSans-Regular.ttf", "Arial.ttf", "arial.ttf", "Helvetica.ttc"]),
-    (Kind::Sans, true, false, &["LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf", "Arial Bold.ttf", "arialbd.ttf"]),
-    (Kind::Sans, false, true, &["LiberationSans-Italic.ttf", "DejaVuSans-Oblique.ttf", "NotoSans-Italic.ttf", "Arial Italic.ttf", "ariali.ttf"]),
+    (Kind::Sans, false, false, &["LiberationSans-Regular.ttf", "Roboto-Regular.ttf", "DejaVuSans.ttf", "NotoSans-Regular.ttf", "Arial.ttf", "arial.ttf", "Helvetica.ttc"]),
+    (Kind::Sans, true, false, &["LiberationSans-Bold.ttf", "Roboto-Bold.ttf", "DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf", "Arial Bold.ttf", "arialbd.ttf"]),
+    (Kind::Sans, false, true, &["LiberationSans-Italic.ttf", "Roboto-Italic.ttf", "DejaVuSans-Oblique.ttf", "NotoSans-Italic.ttf", "Arial Italic.ttf", "ariali.ttf"]),
     (Kind::Sans, true, true, &["LiberationSans-BoldItalic.ttf", "DejaVuSans-BoldOblique.ttf", "NotoSans-BoldItalic.ttf", "arialbi.ttf"]),
-    (Kind::Serif, false, false, &["LiberationSerif-Regular.ttf", "DejaVuSerif.ttf", "NotoSerif-Regular.ttf", "times.ttf", "Times New Roman.ttf"]),
+    (Kind::Serif, false, false, &["LiberationSerif-Regular.ttf", "NotoSerif-Regular.ttf", "DroidSerif-Regular.ttf", "DejaVuSerif.ttf", "NotoSerif-Regular.ttf", "times.ttf", "Times New Roman.ttf"]),
     (Kind::Serif, true, false, &["LiberationSerif-Bold.ttf", "DejaVuSerif-Bold.ttf", "NotoSerif-Bold.ttf", "timesbd.ttf"]),
     (Kind::Serif, false, true, &["LiberationSerif-Italic.ttf", "DejaVuSerif-Italic.ttf", "NotoSerif-Italic.ttf", "timesi.ttf"]),
     (Kind::Serif, true, true, &["LiberationSerif-BoldItalic.ttf", "DejaVuSerif-BoldItalic.ttf", "NotoSerif-BoldItalic.ttf", "timesbi.ttf"]),
-    (Kind::Mono, false, false, &["LiberationMono-Regular.ttf", "DejaVuSansMono.ttf", "NotoSansMono-Regular.ttf", "cour.ttf", "Courier New.ttf"]),
+    (Kind::Mono, false, false, &["LiberationMono-Regular.ttf", "DroidSansMono.ttf", "DejaVuSansMono.ttf", "NotoSansMono-Regular.ttf", "cour.ttf", "Courier New.ttf"]),
     (Kind::Mono, true, false, &["LiberationMono-Bold.ttf", "DejaVuSansMono-Bold.ttf", "NotoSansMono-Bold.ttf", "courbd.ttf"]),
     (Kind::Mono, false, true, &["LiberationMono-Italic.ttf", "DejaVuSansMono-Oblique.ttf", "NotoSansMono-Italic.ttf", "couri.ttf"]),
     (Kind::Mono, true, true, &["LiberationMono-BoldItalic.ttf", "DejaVuSansMono-BoldOblique.ttf", "NotoSansMono-BoldItalic.ttf", "courbi.ttf"]),
@@ -85,6 +85,7 @@ impl FontSystem {
         for r in [
             "/usr/share/fonts",
             "/usr/local/share/fonts",
+            "/system/fonts",
             "/Library/Fonts",
             "/System/Library/Fonts",
             "C:\\Windows\\Fonts",
@@ -136,7 +137,7 @@ impl FontSystem {
             return Err("no usable fonts found; set EMBER_FONT_DIR to a directory containing .ttf files".into());
         }
         // Wide-coverage fallback for missing glyphs.
-        fs.fallback = ["dejavusans.ttf", "notosans-regular.ttf"]
+        fs.fallback = ["dejavusans.ttf", "notosans-regular.ttf", "notosanssymbols-regular.ttf", "seguisym.ttf", "segoeui.ttf", "roboto-regular.ttf"]
             .iter()
             .find_map(|n| files.get(*n))
             .and_then(|p| loaded.get(p).copied().or_else(|| fs.load_file(p).ok()));

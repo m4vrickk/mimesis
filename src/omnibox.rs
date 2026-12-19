@@ -50,6 +50,9 @@ pub fn resolve(input: &str) -> Resolved {
     if t.contains("://") || t.starts_with("about:") || t.starts_with("view-source:") || t.starts_with("data:") || t.starts_with("file:") {
         return Resolved::Url(t.to_string());
     }
+    if let Some(u) = file_url(t) {
+        return Resolved::Url(u);
+    }
     if let Some((kw, rest)) = t.split_once(' ') {
         if let Some(u) = search_url(kw, rest.trim()) {
             let p = PROVIDERS.iter().find(|p| p.keyword == kw).unwrap();
@@ -68,6 +71,20 @@ pub fn resolve(input: &str) -> Resolved {
     }
     let p = PROVIDERS.iter().find(|p| p.keyword == DEFAULT_PROVIDER).unwrap();
     Resolved::Search { provider: p.name, url: p.template.replace("%s", &encode(t)) }
+}
+
+/// Absolute filesystem paths (unix `/x/y`, Windows `C:\\x` or `C:/x`) become file:// URLs.
+fn file_url(t: &str) -> Option<String> {
+    let b = t.as_bytes();
+    let windows = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+    if windows {
+        let p = t.replace('\\', "/");
+        return Url::parse(&format!("file:///{}", p)).ok().map(|u| u.to_string());
+    }
+    if t.starts_with('/') && (!t.contains(' ') || std::path::Path::new(t).exists()) {
+        return Url::from_file_path(t).ok().map(|u| u.to_string());
+    }
+    None
 }
 
 fn format_num(v: f64) -> String {
@@ -328,6 +345,14 @@ mod tests {
         assert!(matches!(resolve("gh rust lang"), Resolved::Search { provider: "GitHub", .. }));
         assert!(matches!(resolve("how do tabs work"), Resolved::Search { provider: "DuckDuckGo (HTML)", .. }));
         assert!(matches!(resolve("10 kg to lb"), Resolved::Convert(_)));
+    }
+
+    #[test]
+    fn file_paths_are_not_hostnames() {
+        assert!(matches!(resolve("/definitely not/a path"), Resolved::Search { .. }));
+        assert_eq!(resolve("/home/u/a.html"), Resolved::Url("file:///home/u/a.html".into()));
+        assert_eq!(resolve("C:\\Users\\me\\a.html"), Resolved::Url("file:///C:/Users/me/a.html".into()));
+        assert_eq!(resolve("D:/x/y.html"), Resolved::Url("file:///D:/x/y.html".into()));
     }
 
     #[test]
