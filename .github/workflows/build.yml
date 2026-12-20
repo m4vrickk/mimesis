@@ -39,23 +39,24 @@ jobs:
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - name: Android SDK/NDK paths
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - name: NDK path
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> $GITHUB_ENV
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> $GITHUB_ENV
-          TC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "$TC" >> $GITHUB_PATH
-          echo "CC_aarch64_linux_android=$TC/aarch64-linux-android26-clang" >> $GITHUB_ENV
-          echo "AR_aarch64_linux_android=$TC/llvm-ar" >> $GITHUB_ENV
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android26-clang" >> $GITHUB_ENV
-      - name: Debug keystore for signing
-        run: |
-          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-      - run: cargo install cargo-apk --locked
-      - run: cargo apk build --release --lib --features desktop
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> $GITHUB_ENV
+      - run: cargo install cargo-ndk --locked
+      # Rust engine + GameActivity glue -> libmimesis.so
+      - run: cargo ndk -t arm64-v8a -P 26 -o android/app/src/main/jniLibs build --release --lib --features android
+      # Java side (MainActivity extends GameActivity) -> APK
+      - run: gradle -p android assembleDebug --no-daemon
+      - run: cp android/app/build/outputs/apk/debug/app-debug.apk Mimi.apk
       - uses: actions/upload-artifact@v4
         with:
           name: Mimi-android
-          path: target/release/apk/Mimi.apk
+          path: Mimi.apk

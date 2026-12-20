@@ -47,6 +47,24 @@ pub enum Key {
     Back,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TextKind {
+    Address,
+    Find,
+    Field,
+}
+
+/// Snapshot of the focused text field (see `App::text_state`).
+#[derive(Clone, Debug)]
+pub struct TextState {
+    /// Changes whenever a different field gets focus.
+    pub epoch: u64,
+    pub text: String,
+    /// The whole text is selected, so the next typed character replaces it.
+    pub select_all: bool,
+    pub kind: TextKind,
+}
+
 #[derive(Clone, Debug)]
 pub enum Input {
     Resize { w: u32, h: u32, scale: f32 },
@@ -65,6 +83,22 @@ pub enum Input {
 enum Source {
     Target(String),
     Html { html: String, url: String },
+    /// Deliver an input event to the page's live script context and re-render.
+    Event { js: crate::js::JsHandle, kind: EventKind, base: String, log: Vec<String>, url: String, follow: Option<String> },
+}
+
+enum EventKind {
+    Click { node: usize, x: f32, y: f32 },
+    Input { node: usize, op: &'static str, text: String },
+    Submit { node: usize },
+}
+
+#[derive(Default)]
+struct After {
+    update: bool,
+    prevented: bool,
+    nav: Option<String>,
+    follow: Option<String>,
 }
 
 struct Request {
@@ -79,7 +113,8 @@ struct Request {
 struct Response {
     tab_id: u64,
     seq: u64,
-    loaded: Loaded,
+    loaded: Option<Loaded>,
+    after: After,
 }
 
 fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
@@ -93,11 +128,28 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
                 Some(ua) => crate::net::set_user_agent(ua),
                 None => crate::net::clear_user_agent(),
             }
-            let loaded = match req.source {
-                Source::Target(t) => page::load_target(&t, &fonts, req.opts, req.reader),
-                Source::Html { html, url } => page::load_html(&html, &url, &fonts, req.opts),
+            let (loaded, after) = match req.source {
+                Source::Target(t) => (Some(page::load_target(&t, &fonts, req.opts, req.reader)), After::default()),
+                Source::Html { html, url } => (Some(page::load_html(&html, &url, &fonts, req.opts)), After::default()),
+                Source::Event { js, kind, base, log, url, follow } => {
+                    let reply = match &kind {
+                        EventKind::Click { node, x, y } => js.event(*node as i64, "click", &format!("{{\"clientX\":{},\"clientY\":{},\"button\":0}}", x, y)),
+                        EventKind::Input { node, op, text } => js.input(*node as i64, op, text),
+                        EventKind::Submit { node } => js.submit(*node as i64),
+                    };
+                    match reply {
+                        Some(r) => {
+                            let nav = r.nav.clone().and_then(|n| url::Url::parse(&base).ok().and_then(|b| b.join(&n).ok()).map(|u| u.to_string()));
+                            let after = After { update: true, prevented: r.prevented, nav, follow };
+                            let rendered = page::render_update(r, &base, log, js, req.opts, &fonts);
+                            (Some(Loaded { url, rendered }), after)
+                        }
+                        // the script thread is gone: behave as if the page had no scripts
+                        None => (None, After { update: true, prevented: false, nav: None, follow }),
+                    }
+                }
             };
-            if tx.send(Response { tab_id: req.tab_id, seq: req.seq, loaded }).is_err() {
+            if tx.send(Response { tab_id: req.tab_id, seq: req.seq, loaded, after }).is_err() {
                 break;
             }
         }
@@ -137,6 +189,8 @@ enum Focus {
     Page,
     Address,
     Find,
+    /// A text field inside the page (`App::field`).
+    Field,
 }
 
 const MENU_ITEMS: &[&str] = &["New tab", "Reopen closed tab", "Bookmarks", "History", "Session and closed tabs", "Find in page", "Reader mode", "Zoom in", "Zoom out", "Close duplicate tabs", "Settings", "About Mimi"];
@@ -181,6 +235,14 @@ pub struct App {
     inset_bottom: f32,
     kb_shift: bool,
     kb_sym: bool,
+    field: Option<usize>,
+    /// Mirror of the focused page field's text (the page's own value lags one re-render behind).
+    field_text: String,
+    /// The OS keyboard (Gboard etc.) is used, so the built-in drawn keyboard stays hidden.
+    native_ime: bool,
+    anim_t0: std::time::Instant,
+    focus_epoch: u64,
+    focus_sig: (u8, Option<usize>, u64),
     last_size_requested: (u32, u32),
 }
 
@@ -193,7 +255,7 @@ impl App {
         let (resp_tx, resp_rx) = channel();
         spawn_worker(req_rx, resp_tx);
         let fonts = FontSystem::load_system().expect("no fonts available");
-        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, last_size_requested: (0, 0) };
+        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, field: None, field_text: String::new(), native_ime: false, anim_t0: std::time::Instant::now(), focus_epoch: 0, focus_sig: (0, None, 0), last_size_requested: (0, 0) };
         app.load_active();
         app
     }
@@ -213,8 +275,72 @@ impl App {
         self.inset_bottom = bottom.max(0.0);
     }
 
+    /// `https://www.example.com/a/b?q=1` -> `example.com/a/b`; anything else unchanged.
+    fn friendly_addr(url: &str) -> String {
+        let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return url.to_string() };
+        let rest = rest.strip_prefix("www.").unwrap_or(rest);
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest).trim_end_matches('/');
+        let mut out: String = rest.chars().take(60).collect();
+        if rest.chars().count() > 60 {
+            out.push('…');
+        }
+        out
+    }
+
     fn kb_visible(&self) -> bool {
-        self.mobile() && self.focus != Focus::Page
+        self.mobile() && !self.native_ime && self.focus != Focus::Page
+    }
+
+    /// Use the platform's own keyboard through the shell instead of drawing one.
+    pub fn set_native_ime(&mut self, on: bool) {
+        self.native_ime = on;
+    }
+
+    /// Whether the Back key would do something inside the app (otherwise the OS may close it).
+    pub fn can_go_back(&self) -> bool {
+        self.menu_open || self.tabs_open || self.focus != Focus::Page || self.browser.tab().can_back()
+    }
+
+    /// The text field that currently has focus, for a shell that mirrors it into the OS input method.
+    pub fn text_state(&mut self) -> Option<TextState> {
+        let (text, select_all, kind, tag) = match self.focus {
+            Focus::Address => (self.addr.clone(), self.addr_sel, TextKind::Address, 1u8),
+            Focus::Find => (self.find.as_ref().map(|f| f.query.clone()).unwrap_or_default(), false, TextKind::Find, 2),
+            Focus::Field => (self.field_text.clone(), false, TextKind::Field, 3),
+            Focus::Page => return None,
+        };
+        let sig = (tag, self.field, self.browser.tab().id);
+        if sig != self.focus_sig {
+            self.focus_sig = sig;
+            self.focus_epoch += 1;
+        }
+        Some(TextState { epoch: self.focus_epoch, text, select_all, kind })
+    }
+
+    /// The OS input method changed the whole text of the focused field (typing, swipe, autocorrect, voice, paste).
+    pub fn set_text(&mut self, text: &str) {
+        let text = text.replace(['\n', '\r'], " ");
+        match self.focus {
+            Focus::Address => {
+                self.addr = text;
+                self.addr_sel = false;
+                self.update_suggestions();
+            }
+            Focus::Find => {
+                if let Some(f) = self.find.as_mut() {
+                    f.query = text;
+                }
+                self.refresh_find();
+                self.find_step(0);
+            }
+            Focus::Field => {
+                self.field_text = text.clone();
+                if let Some(n) = self.field {
+                    self.send_event(EventKind::Input { node: n, op: "set", text }, None);
+                }
+            }
+            Focus::Page => {}
+        }
     }
     fn kb_row_h(&self) -> f32 {
         50.0 * self.s()
@@ -425,7 +551,7 @@ impl App {
                 let mut tiles = String::new();
                 let mut seen: Vec<String> = vec![];
                 let mut add = |url: &str, title: &str, tiles: &mut String| {
-                    if seen.len() >= 8 || seen.iter().any(|u| u == url) || url.starts_with("about:") || title.starts_with("This page can't") {
+                    if seen.len() >= 12 || seen.iter().any(|u| browser::host_of(u) == browser::host_of(url)) || url.starts_with("about:") || title.starts_with("This page can't") {
                         return;
                     }
                     seen.push(url.to_string());
@@ -438,6 +564,9 @@ impl App {
                 }
                 for e in b.search_history("", 40) {
                     add(&e.url, &e.title, &mut tiles);
+                }
+                for (u, n) in [("https://m.youtube.com", "YouTube"), ("https://en.wikipedia.org", "Wikipedia"), ("https://github.com", "GitHub"), ("https://duckduckgo.com", "DuckDuckGo"), ("https://www.reddit.com", "Reddit"), ("https://news.ycombinator.com", "Hacker News"), ("https://www.bbc.com", "BBC"), ("https://www.google.com", "Google")] {
+                    add(u, n, &mut tiles);
                 }
                 let shortcuts = if tiles.is_empty() { "<p class=hint>Sites you visit and bookmark show up here.</p>".to_string() } else { format!("<div class=grid>{}</div>", tiles) };
                 Some(format!("<!doctype html><html><head><title>New tab</title><style>body{{font-family:sans-serif;margin:0;background:#1c1b22;color:#fbfbfe}}main{{max-width:520px;margin:0 auto;padding:48px 16px 24px;text-align:center}}.logo{{font-size:54px;font-weight:bold;color:#87a5ff;margin:36px 0 4px}}.tag{{color:#a6a6b6;margin:0 0 36px}}.grid{{display:flex;flex-wrap:wrap;justify-content:center}}.tile{{display:block;width:25%;box-sizing:border-box;padding:8px 2px;text-decoration:none;color:#fbfbfe}}.ic{{width:56px;height:56px;line-height:56px;margin:0 auto 8px;border-radius:28px;background:#2b2a33;font-size:24px;font-weight:bold;color:#87a5ff}}.nm{{font-size:12px;color:#a6a6b6}}.hint{{color:#a6a6b6}}h2{{font-size:14px;color:#a6a6b6;text-align:left;margin:0 0 10px}}</style></head><body><main><div class=logo>Mimi</div><p class=tag>Search or enter an address above</p><h2>Shortcuts</h2>{}</main></body></html>", shortcuts))
@@ -589,21 +718,40 @@ impl App {
             }
             self.pending.remove(&r.tab_id);
             changed = true;
-            let title = r.loaded.rendered.title.clone();
+            if r.after.update {
+                if let Some(l) = r.loaded {
+                    self.pages.insert(r.tab_id, PageView { rendered: l.rendered });
+                    self.touch(r.tab_id);
+                    if self.find.is_some() {
+                        self.refresh_find();
+                    }
+                    self.clamp_scroll();
+                }
+                if let Some(nav) = r.after.nav {
+                    self.go(&nav);
+                } else if !r.after.prevented {
+                    if let Some(href) = r.after.follow {
+                        self.go(&href);
+                    }
+                }
+                continue;
+            }
+            let Some(loaded) = r.loaded else { continue };
+            let title = loaded.rendered.title.clone();
             if let Some(i) = self.browser.tabs.iter().position(|t| t.id == r.tab_id) {
                 let prev = self.browser.active;
                 self.browser.active = i;
                 self.browser.tab_mut().loading = false;
-                self.browser.replace_current(&r.loaded.url);
+                self.browser.replace_current(&loaded.url);
                 if !title.starts_with("This page can't") {
-                    self.browser.record_visit(&r.loaded.url, &title);
+                    self.browser.record_visit(&loaded.url, &title);
                 }
                 self.browser.active = prev;
                 if i == prev {
-                    self.addr = if r.loaded.url == browser::START_PAGE { String::new() } else { r.loaded.url.clone() };
+                    self.addr = if loaded.url == browser::START_PAGE { String::new() } else { loaded.url.clone() };
                 }
             }
-            self.pages.insert(r.tab_id, PageView { rendered: r.loaded.rendered });
+            self.pages.insert(r.tab_id, PageView { rendered: loaded.rendered });
             self.touch(r.tab_id);
             if self.find.is_some() {
                 self.refresh_find();
@@ -709,11 +857,31 @@ impl App {
                         }
                         self.refresh_find();
                     }
+                    Focus::Field => {
+                        self.field_text.push_str(&text);
+                        if let Some(n) = self.field {
+                            self.send_event(EventKind::Input { node: n, op: "insert", text }, None);
+                        }
+                    }
                     Focus::Page => {}
                 }
                 true
             }
         }
+    }
+
+    /// Hand an input event to the active page's script context (re-rendered on reply).
+    fn send_event(&mut self, kind: EventKind, follow: Option<String>) -> bool {
+        let id = self.browser.tab().id;
+        let url = self.browser.tab().url().to_string();
+        let Some(p) = self.pages.get(&id) else { return false };
+        let Some(js) = p.rendered.js.clone() else { return false };
+        let (base, log) = (p.rendered.base.clone(), p.rendered.log.clone());
+        self.seq += 1;
+        self.pending.insert(id, self.seq);
+        let opts = self.page_opts(&url);
+        let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Event { js, kind, base, log, url, follow }, opts, reader: false, user_agent: None });
+        true
     }
 
     fn click(&mut self, x: f32, y: f32, mods: Mods, middle: bool) -> bool {
@@ -837,6 +1005,32 @@ impl App {
         let scroll = self.browser.tab().scroll;
         let (px, py) = (x, y - self.content_top() + scroll);
         let hit = self.pages.get(&id).and_then(|p| p.rendered.links.iter().rev().find(|l| Self::inside(l.rect, px, py)).map(|l| l.href.clone()));
+        let target = self.pages.get(&id).and_then(|p| p.rendered.node_at(px, py));
+        if let Some(t) = &target {
+            if t.editable {
+                self.focus = Focus::Field;
+                self.field = Some(t.node);
+                self.field_text = t.value.clone();
+                let vh = self.viewport_h();
+                if t.rect.y - scroll > vh * 0.4 {
+                    self.browser.tab_mut().scroll = t.rect.y - vh * 0.2;
+                    self.clamp_scroll();
+                }
+            }
+        }
+        // Pages with scripts get the click first; a link is only followed if no handler cancels it.
+        let scripted = self.pages.get(&id).map_or(false, |p| p.rendered.js.is_some());
+        if let (Some(t), true, false) = (target, scripted, mods.ctrl || middle) {
+            let follow = hit.clone().filter(|h| !h.starts_with("mimi:") && !(h.contains('#') && h.split('#').next() == self.browser.tab().url().split('#').next()));
+            let internal = hit.clone().filter(|h| h.starts_with("mimi:"));
+            if let Some(h) = internal {
+                self.go(&h);
+                return true;
+            }
+            if self.send_event(EventKind::Click { node: t.node, x: px, y: py }, follow) {
+                return true;
+            }
+        }
         if let Some(href) = hit {
             let cur = self.browser.tab().url().to_string();
             let strip = |u: &str| u.split('#').next().unwrap_or("").to_string();
@@ -1033,6 +1227,18 @@ impl App {
                     self.addr.clear();
                 }
             }
+            (Focus::Field, Key::Enter) => {
+                if let Some(n) = self.field {
+                    self.send_event(EventKind::Submit { node: n }, None);
+                }
+            }
+            (Focus::Field, Key::Backspace) => {
+                self.field_text.pop();
+                if let Some(n) = self.field {
+                    self.send_event(EventKind::Input { node: n, op: "backspace", text: String::new() }, None);
+                }
+            }
+            (Focus::Field, Key::Escape) => self.focus = Focus::Page,
             (Focus::Find, Key::Enter) => self.find_step(if mods.shift { -1 } else { 1 }),
             (Focus::Find, Key::Backspace) => {
                 if let Some(f) = self.find.as_mut() {
@@ -1125,6 +1331,12 @@ impl App {
                 }
                 self.refresh_find();
                 self.find_step(0);
+            }
+            Focus::Field => {
+                self.field_text.push(c);
+                if let Some(n) = self.field {
+                    self.send_event(EventKind::Input { node: n, op: "insert", text: c.to_string() }, None);
+                }
             }
             Focus::Page => {
                 if c == ' ' {
@@ -1261,6 +1473,13 @@ impl App {
         // toolbar
         c.fill_rect(Rect { x: 0.0, y: self.tab_h(), w: self.w as f32, h: self.bar_h() }, TOOLBAR, None, 1.0);
         c.fill_rect(Rect { x: 0.0, y: self.tab_h() + self.bar_h() - 1.0, w: self.w as f32, h: 1.0 }, BORDER, None, 1.0);
+        if self.pending.contains_key(&tab.id) || tab.loading {
+            let t = self.anim_t0.elapsed().as_secs_f32();
+            let seg = self.w as f32 * 0.35;
+            let x = ((t * 0.9) % 1.0) * (self.w as f32 + seg) - seg;
+            let y = self.tab_h() + self.bar_h() - 3.0 * s;
+            c.fill_rect(Rect { x: x.max(0.0), y, w: (x + seg).min(self.w as f32) - x.max(0.0), h: 3.0 * s }, ACCENT, None, 1.0);
+        }
         if !mobile {
             self.icon(&mut c, self.btn(0), "back", if tab.can_back() { TEXT } else { BORDER });
             self.icon(&mut c, self.btn(1), "forward", if tab.can_forward() { TEXT } else { BORDER });
@@ -1281,7 +1500,7 @@ impl App {
             let wd = Canvas::text_width(&self.fonts, &self.addr, 14.0 * s, false).min(a.w - (tx - a.x) - 14.0 * s);
             c.fill_rect(Rect { x: tx, y: a.y + 6.0 * s, w: wd, h: a.h - 12.0 * s }, SEL, None, 1.0);
         }
-        let shown = if self.focus == Focus::Address { if self.addr_sel { self.addr.clone() } else { format!("{}|", self.addr) } } else if self.addr.is_empty() { "Search or enter address".to_string() } else { self.addr.clone() };
+        let shown = if self.focus == Focus::Address { if self.addr_sel { self.addr.clone() } else { format!("{}|", self.addr) } } else if self.addr.is_empty() { "Search or enter address".to_string() } else { Self::friendly_addr(&self.addr) };
         let muted = self.focus != Focus::Address && self.addr.is_empty();
         self.label(&mut c, &shown, tx, a.y + a.h / 2.0, if mobile { 16.0 * s } else { 14.0 * s }, if muted { MUTED } else { TEXT }, false, Some(a.w - (tx - a.x) - 14.0 * s));
         let starred = self.browser.is_bookmarked(tab.url());
@@ -1563,6 +1782,45 @@ mod tests {
         tap(&mut app, Kk::Sym);
         tap(&mut app, Kk::Ch('@'));
         assert_eq!(app.addr, "Rus@");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn page_scripts_receive_clicks_and_typing() {
+        let (mut app, dir) = temp_app("js");
+        app.handle(Input::Resize { w: 900, h: 700, scale: 1.0 });
+        let html = "<!doctype html><html><body><button id=b style='width:200px;height:40px'>go</button><p id=out>idle</p><input id=q name=q style='width:200px;height:30px'><p id=echo></p>\
+<script>document.getElementById('b').addEventListener('click',function(){document.getElementById('out').textContent='clicked';});\
+document.getElementById('q').addEventListener('input',function(e){document.getElementById('echo').textContent='typed:'+e.target.value;});</script></body></html>";
+        let path = dir.join("t.html");
+        std::fs::write(&path, html).unwrap();
+        app.go(path.to_str().unwrap());
+        app.wait_idle(8000);
+        let words = |app: &App| -> String { app.pages.get(&app.browser.tab().id).unwrap().rendered.words.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join(" ") };
+        assert!(words(&app).contains("idle"), "{}", words(&app));
+        let ct = app.content_top();
+        let click_at = |app: &mut App, sel_y: f32| {
+            app.handle(Input::Click { x: 30.0, y: ct + sel_y, mods: Mods::default(), middle: false });
+            app.wait_idle(8000);
+        };
+        let nodes = app.pages.get(&app.browser.tab().id).unwrap().rendered.nodes.clone();
+        let rect_of = |tag_idx: usize| nodes.iter().filter(|n| n.editable == (tag_idx == 1)).next().unwrap().rect;
+        let _ = rect_of;
+        // button is the first element box with height 40
+        let b = nodes.iter().filter(|n| !n.editable && n.rect.w >= 190.0 && n.rect.w < 260.0 && n.rect.h >= 30.0 && n.rect.h < 80.0).last().unwrap_or_else(|| panic!("button box in {:?}", nodes)).rect;
+        click_at(&mut app, b.y + 10.0);
+        assert!(words(&app).contains("clicked"), "{}", words(&app));
+        let q = app.pages.get(&app.browser.tab().id).unwrap().rendered.nodes.iter().find(|n| n.editable).expect("input box").rect;
+        click_at(&mut app, q.y + 5.0);
+        assert!(app.wants_text());
+        for ch in "hi".chars() {
+            app.handle(Input::Char { c: ch, mods: Mods::default() });
+            app.wait_idle(8000);
+        }
+        assert!(words(&app).contains("typed:hi"), "{}", words(&app));
+        app.handle(Input::Key { key: Key::Backspace, mods: Mods::default() });
+        app.wait_idle(8000);
+        assert!(words(&app).contains("typed:h") && !words(&app).contains("typed:hi"), "{}", words(&app));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

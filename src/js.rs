@@ -5,6 +5,9 @@
 //! console, location, ...) on top of it.
 
 use std::cell::RefCell;
+use std::sync::mpsc::{channel, Sender};
+use std::thread;
+use std::time::Duration;
 
 use boa_engine::{js_string, Context, JsResult, JsString, JsValue, NativeFunction, Source};
 use url::Url;
@@ -243,11 +246,53 @@ pub struct ScriptResult {
     pub log: Vec<String>,
 }
 
-/// Run all `<script>` elements (inline and external, in document order) against `dom`.
-pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
-    // gather scripts first
+/// What a page script did in response to an input event.
+pub struct EventReply {
+    pub dom: Dom,
+    pub log: Vec<String>,
+    /// A listener called `preventDefault()`.
+    pub prevented: bool,
+    /// A form submission asked to navigate here (GET forms only).
+    pub nav: Option<String>,
+}
+
+pub enum JsCmd {
+    /// Dispatch a bubbling DOM event at `node` (-1 = document). `detail` is a JSON object of extra fields.
+    Event { node: i64, ty: String, detail: String, reply: Sender<EventReply> },
+    /// Edit a form control: `op` is "insert", "backspace" or "set".
+    Input { node: i64, op: String, text: String, reply: Sender<EventReply> },
+    /// Submit the form containing `node`.
+    Submit { node: i64, reply: Sender<EventReply> },
+    /// Advance timers and promises (animations, debounced searches, ...).
+    Tick { reply: Sender<EventReply> },
+}
+
+/// A live script context kept after load so the page can react to clicks and typing.
+#[derive(Clone)]
+pub struct JsHandle(Sender<JsCmd>);
+
+impl JsHandle {
+    fn ask(&self, mk: impl FnOnce(Sender<EventReply>) -> JsCmd) -> Option<EventReply> {
+        let (tx, rx) = channel();
+        self.0.send(mk(tx)).ok()?;
+        rx.recv_timeout(Duration::from_secs(8)).ok()
+    }
+    pub fn event(&self, node: i64, ty: &str, detail: &str) -> Option<EventReply> {
+        self.ask(|reply| JsCmd::Event { node, ty: ty.into(), detail: detail.into(), reply })
+    }
+    pub fn input(&self, node: i64, op: &str, text: &str) -> Option<EventReply> {
+        self.ask(|reply| JsCmd::Input { node, op: op.into(), text: text.into(), reply })
+    }
+    pub fn submit(&self, node: i64) -> Option<EventReply> {
+        self.ask(|reply| JsCmd::Submit { node, reply })
+    }
+    pub fn tick(&self) -> Option<EventReply> {
+        self.ask(|reply| JsCmd::Tick { reply })
+    }
+}
+
+fn gather_sources(dom: &Dom, base: &Url, log: &mut Vec<String>) -> Vec<(String, String)> {
     let mut sources: Vec<(String, String)> = vec![];
-    let mut log = vec![];
     for n in dom.descendants(0) {
         let Some(el) = dom.element(n) else { continue };
         if el.tag != "script" {
@@ -255,8 +300,8 @@ pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
         }
         if let Some(t) = el.attr("type") {
             let t = t.to_ascii_lowercase();
-            if !(t.is_empty() || t.contains("javascript") || t == "text/babel" && false) {
-                continue; // json, importmap, module (unsupported) …
+            if !(t.is_empty() || t.contains("javascript")) {
+                continue; // json, importmap, module (unsupported) ...
             }
         }
         if let Some(src) = el.attr("src") {
@@ -268,20 +313,31 @@ pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
             sources.push((format!("inline-{}", n), dom.text_content(n)));
         }
     }
-    if sources.is_empty() {
-        return ScriptResult { dom, log };
-    }
-    HOST.with(|h| *h.borrow_mut() = Some(Host { dom, log, location: base.to_string(), vw: vp.0, vh: vp.1 }));
+    sources
+}
 
+fn eval(ctx: &mut Context, name: &str, code: &str) -> Option<String> {
+    match ctx.eval(Source::from_bytes(code)) {
+        Ok(v) => v.to_string(ctx).ok().map(|s| s.to_std_string_escaped()),
+        Err(e) => {
+            with_host(|h| h.log.push(format!("js error in {}: {}", name, e)));
+            None
+        }
+    }
+}
+
+/// Install the host for this thread, run every script and fire the load events.
+/// Returns `None` when the page has no scripts (nothing is installed then).
+fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, sources: &[(String, String)]) -> Option<Context> {
+    if sources.is_empty() {
+        return None;
+    }
+    let dom = dom.take()?;
+    HOST.with(|h| *h.borrow_mut() = Some(Host { dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1 }));
     let mut ctx = Context::default();
     let _ = ctx.register_global_callable(js_string!("__native"), 1, NativeFunction::from_fn_ptr(native));
-    let mut eval = |ctx: &mut Context, name: &str, code: &str| {
-        if let Err(e) = ctx.eval(Source::from_bytes(code)) {
-            with_host(|h| h.log.push(format!("js error in {}: {}", name, e)));
-        }
-    };
     eval(&mut ctx, "prelude", include_str!("prelude.js"));
-    for (name, code) in &sources {
+    for (name, code) in sources {
         eval(&mut ctx, name, code);
         let _ = ctx.run_jobs();
     }
@@ -289,7 +345,70 @@ pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
     let _ = ctx.run_jobs();
     eval(&mut ctx, "timers", "__runTimers(2000, 500);");
     let _ = ctx.run_jobs();
-    drop(ctx);
-    let host = HOST.with(|h| h.borrow_mut().take()).unwrap();
-    ScriptResult { dom: host.dom, log: host.log }
+    Some(ctx)
+}
+
+fn snapshot() -> (Dom, Vec<String>) {
+    with_host(|h| (h.dom.clone(), std::mem::take(&mut h.log)))
+}
+
+/// Run all `<script>` elements once and drop the context (CLI and tests).
+pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
+    let mut log = vec![];
+    let sources = gather_sources(&dom, base, &mut log);
+    let mut slot = Some(dom);
+    match boot(&mut slot, base, vp, log, &sources) {
+        Some(ctx) => {
+            drop(ctx);
+            let host = HOST.with(|h| h.borrow_mut().take()).unwrap();
+            ScriptResult { dom: host.dom, log: host.log }
+        }
+        None => ScriptResult { dom: slot.unwrap_or_else(|| Dom::new()), log: vec![] },
+    }
+}
+
+/// Like `run_scripts`, but keeps the context alive on its own thread so input events can be
+/// delivered later. Pages without scripts get no session.
+pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Option<JsHandle>) {
+    let mut log = vec![];
+    let sources = gather_sources(&dom, base, &mut log);
+    if sources.is_empty() {
+        return (ScriptResult { dom, log }, None);
+    }
+    let fallback = dom.clone();
+    let (init_tx, init_rx) = channel::<ScriptResult>();
+    let (tx, rx) = channel::<JsCmd>();
+    let base = base.clone();
+    let spawned = thread::Builder::new().name("mimesis-js".into()).stack_size(32 << 20).spawn(move || {
+        let mut slot = Some(dom);
+        let Some(mut ctx) = boot(&mut slot, &base, vp, log, &sources) else { return };
+        let (dom, log) = snapshot();
+        if init_tx.send(ScriptResult { dom, log }).is_err() {
+            return;
+        }
+        while let Ok(cmd) = rx.recv() {
+            let (reply, code) = match cmd {
+                JsCmd::Event { node, ty, detail, reply } => (reply, format!("__dispatch({}, {}, {})", node, json_escape(&ty), json_escape(&detail))),
+                JsCmd::Input { node, op, text, reply } => (reply, format!("__input({}, {}, {})", node, json_escape(&op), json_escape(&text))),
+                JsCmd::Submit { node, reply } => (reply, format!("__submit({})", node)),
+                JsCmd::Tick { reply } => (reply, "__tick()".to_string()),
+            };
+            let out = eval(&mut ctx, "event", &code).unwrap_or_default();
+            let _ = ctx.run_jobs();
+            eval(&mut ctx, "timers", "__runTimers(__now() + 300, 200);");
+            let _ = ctx.run_jobs();
+            let (dom, log) = snapshot();
+            let (flag, nav) = out.split_once('|').unwrap_or(("0", ""));
+            let prevented = flag == "1";
+            let nav = Some(nav.to_string()).filter(|n| !n.is_empty());
+            let _ = reply.send(EventReply { dom, log, prevented, nav });
+        }
+    });
+    if spawned.is_err() {
+        return (ScriptResult { dom: fallback, log: vec!["js thread failed".into()] }, None);
+    }
+    match init_rx.recv() {
+        Ok(r) => (r, Some(JsHandle(tx))),
+        Err(_) => (ScriptResult { dom: fallback, log: vec!["js session crashed during load".into()] }, None),
+    }
 }

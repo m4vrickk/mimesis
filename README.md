@@ -78,3 +78,18 @@ regenerate with `mimesis --features-md > FEATURES.md`.
 `dom` `html` `css` `style` `layout` `font` `paint` `page` (engine) ·
 `js` + `prelude.js` (JavaScript) · `net` · `omnibox` `reader` `about` `features` (browser features) ·
 `browser` (tabs/history/bookmarks/sessions/profiles, pure logic) · `ui` (app chrome) · `shell` (winit/softbuffer).
+
+
+## What changed in this update
+
+- **Interactive pages.** Scripts now stay alive after load. Clicks, taps and typing are delivered to the page
+  (`click`, `input`, `submit`, bubbling to `document`/`window`), so JS-driven buttons, menus and search boxes
+  work; GET forms submit. Text fields in pages open the keyboard. (`js::start_session`, `js::JsHandle`.)
+- **Android uses the real system keyboard.** The Android shell is now `GameActivity` + `android-activity`
+  (`src/android_shell.rs`, `android/`): Gboard swipe typing, autocorrect, voice and emoji work because the
+  focused field is mirrored into a genuine `InputConnection`. The drawn keyboard is desktop-only now.
+- **UI.** Loading bar, compact address display, default shortcut tiles, fling scrolling on Android,
+  focused page fields scroll above the keyboard, exact keyboard/system-bar insets (API 30+ `WindowInsets.Type`).
+- **Android build** is `cargo ndk` (builds `libmimesis.so`) + Gradle (`android/`), see `.github/workflows/build.yml`.
+
+Not done: video playback / YouTube (needs Media Source Extensions, a video decoder and a much faster JS engine).

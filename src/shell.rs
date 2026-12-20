@@ -61,7 +61,6 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
                                 .build(elwt)
                                 .expect("window"),
                         );
-                        #[cfg(not(target_os = "android"))]
                         w.set_ime_allowed(true);
                         window_o = Some(w.clone());
                         w
@@ -234,20 +233,4 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
             _ => {}
         }
     });
-}
-
-/// Android entry point (built as a cdylib by cargo-apk).
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-fn android_main(app: winit::platform::android::activity::AndroidApp) {
-    use winit::platform::android::EventLoopBuilderExtAndroid;
-    let data_dir = app.internal_data_path();
-    let inset_app = app.clone();
-    let event_loop = winit::event_loop::EventLoopBuilder::new().with_android_app(app).build().expect("event loop");
-    // The window extends under the status/navigation bars; ask Android how big they really are.
-    let insets: InsetFn = Box::new(move |_win_h, scale| {
-        let _ = scale;
-        crate::android_insets::system_insets(inset_app.vm_as_ptr(), inset_app.activity_as_ptr()).map(|(_l, top, _r, bottom)| (top as f32, bottom as f32))
-    });
-    run(event_loop, Options { insets: Some(insets), data_dir, profile: "default".into(), initial: None });
 }

@@ -23,7 +23,10 @@
       ev.target = ev.target || this; ev.currentTarget = this;
       for (const f of (this.__l[ev.type] || []).slice()) { try { f.call(this, ev); } catch (e) { console.error(String(e)); } }
       const h = this['on' + ev.type]; if (typeof h === 'function') { try { h.call(this, ev); } catch (e) { console.error(String(e)); } }
-      if (ev.bubbles && !ev.__stop && this.parentNode) this.parentNode.dispatchEvent(ev);
+      if (ev.bubbles && !ev.__stop) {
+        const up = this.parentNode || (this.nodeType === 1 ? g.document : null);
+        if (up) up.dispatchEvent(ev); else if (this === g.document && g.__wl) g.dispatchEvent(ev);
+      }
       return !ev.defaultPrevented;
     }
   }
@@ -250,4 +253,50 @@
   g.Node = Node; g.Element = Element; g.HTMLElement = Element; g.Text = Text; g.Event = Event; g.CustomEvent = CustomEvent; g.EventTarget = EventTarget;
   for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) g[k] = EventTarget.prototype[k].bind(Object.assign(g.__wl = g.__wl || {}, { __l: {} }));
   g.__fire = (type) => { document.readyState = type === 'DOMContentLoaded' ? 'interactive' : 'complete'; document.dispatchEvent(new Event(type, { bubbles: true })); if (type === 'load') g.dispatchEvent(new Event('load')); };
+
+  // ---- input delivered after load (see js::JsHandle) ----
+  g.__now = () => now;
+  g.__dispatch = (id, type, detail) => {
+    const el = id < 0 ? document : wrap(id);
+    if (!el) return '0|';
+    const ev = new Event(type, { bubbles: true, cancelable: true });
+    try { Object.assign(ev, JSON.parse(detail || '{}')); } catch (e) {}
+    ev.target = el;
+    const ok = el.dispatchEvent(ev);
+    if (ok && type === 'click' && el.nodeType === 1 && N('tag', id) === 'input') {
+      const t = (el.getAttribute('type') || '').toLowerCase();
+      if (t === 'checkbox') { if (el.hasAttribute('checked')) el.removeAttribute('checked'); else el.setAttribute('checked', ''); el.dispatchEvent(Object.assign(new Event('change', { bubbles: true }), { target: el })); }
+    }
+    return (ok ? '0' : '1') + '|';
+  };
+  g.__input = (id, op, text) => {
+    const el = wrap(id);
+    if (!el) return '0|';
+    let v = String(el.value || '');
+    if (op === 'insert') v += text; else if (op === 'backspace') v = Array.from(v).slice(0, -1).join(''); else v = text;
+    el.value = v;
+    const ev = new Event('input', { bubbles: true });
+    ev.data = op === 'insert' ? text : null; ev.inputType = op === 'insert' ? 'insertText' : 'deleteContentBackward'; ev.target = el;
+    el.dispatchEvent(ev);
+    return '0|';
+  };
+  g.__submit = (id) => {
+    let f = wrap(id);
+    f = f && (N('tag', id) === 'form' ? f : f.closest('form'));
+    if (!f) return '0|';
+    const ev = new Event('submit', { bubbles: true, cancelable: true }); ev.target = f;
+    if (!f.dispatchEvent(ev)) return '1|';
+    if ((f.getAttribute('method') || 'get').toLowerCase() !== 'get') return '0|';
+    const enc = encodeURIComponent, parts = [];
+    for (const el of f.querySelectorAll('input,select,textarea')) {
+      const n = el.getAttribute('name'); if (!n || el.hasAttribute('disabled')) continue;
+      const t = (el.getAttribute('type') || 'text').toLowerCase();
+      if (['submit', 'button', 'reset', 'file', 'image'].includes(t)) continue;
+      if ((t === 'checkbox' || t === 'radio') && !el.hasAttribute('checked')) continue;
+      parts.push(enc(n) + '=' + enc(el.value || '').replace(/%20/g, '+'));
+    }
+    const action = (f.getAttribute('action') || g.location.href).split('#')[0].split('?')[0];
+    return '0|' + action + '?' + parts.join('&');
+  };
+  g.__tick = () => '0|';
 })(globalThis);

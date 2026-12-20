@@ -38,6 +38,29 @@ pub struct Rendered {
     pub dom_html: String,
     pub links: Vec<LinkRect>,
     pub words: Vec<WordRect>,
+    /// Element boxes in paint order (later = on top), for hit-testing clicks against the DOM.
+    pub nodes: Vec<NodeRect>,
+    /// Document URL, needed to resolve form actions after the page changes itself.
+    pub base: String,
+    /// Live script context, if the page has scripts.
+    pub js: Option<crate::js::JsHandle>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeRect {
+    pub node: NodeId,
+    pub rect: layout::Rect,
+    /// A text-like `<input>`: tapping it should open the keyboard.
+    pub editable: bool,
+    /// Current `value` of an editable input (empty otherwise).
+    pub value: String,
+}
+
+impl Rendered {
+    /// Deepest element under a document-space point.
+    pub fn node_at(&self, x: f32, y: f32) -> Option<NodeRect> {
+        self.nodes.iter().rev().find(|n| x >= n.rect.x && x < n.rect.x + n.rect.w && y >= n.rect.y && y < n.rect.y + n.rect.h).cloned()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +92,41 @@ fn link_for(dom: &Dom, node: NodeId, base: &Url) -> Option<String> {
         cur = dom.parent(n);
     }
     None
+}
+
+fn is_editable(dom: &Dom, n: NodeId) -> bool {
+    match dom.element(n) {
+        Some(el) if el.tag == "input" => matches!(el.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(), "text" | "search" | "email" | "url" | "password" | "number" | "tel"),
+        _ => false,
+    }
+}
+
+fn field_value(dom: &Dom, n: NodeId) -> String {
+    if is_editable(dom, n) { dom.element(n).and_then(|e| e.attr("value")).unwrap_or("").to_string() } else { String::new() }
+}
+
+fn collect_nodes(dom: &Dom, b: &layout::LayoutBox, out: &mut Vec<NodeRect>) {
+    if let Some(n) = b.node {
+        if dom.element(n).is_some() && b.border_rect.w > 0.0 && b.border_rect.h > 0.0 {
+            out.push(NodeRect { node: n, rect: b.border_rect, editable: is_editable(dom, n), value: field_value(dom, n) });
+        }
+    }
+    for l in &b.lines {
+        for f in &l.frags {
+            match f {
+                layout::Frag::Text(t) => {
+                    let el = t.node.and_then(|n| if dom.element(n).is_some() { Some(n) } else { dom.parent(n) });
+                    if let Some(n) = el {
+                        out.push(NodeRect { node: n, rect: layout::Rect { x: t.x, y: l.y, w: t.width, h: l.height }, editable: is_editable(dom, n), value: field_value(dom, n) });
+                    }
+                }
+                layout::Frag::Atomic(ab) => collect_nodes(dom, ab, out),
+            }
+        }
+    }
+    for c in b.children.iter().chain(b.abs_children.iter()) {
+        collect_nodes(dom, c, out);
+    }
 }
 
 fn collect_hits(dom: &Dom, base: &Url, b: &layout::LayoutBox, links: &mut Vec<LinkRect>, words: &mut Vec<WordRect>) {
@@ -177,11 +235,13 @@ pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &Font
     style::set_zoom(opts.zoom);
     let z = style::zoom();
     let vp = (opts.width as f32 / z, opts.height as f32 / z);
-    let res = crate::js::run_scripts(dom0, base, vp);
+    let (res, js) = crate::js::start_session(dom0, base, vp);
     log.extend(res.log);
     let dom0 = res.dom;
     let title = dom0.find_by_tag("title").map(|t| dom0.text_content(t).trim().to_string()).unwrap_or_default();
-    render_dom(dom0, base, opts, fonts, title, log)
+    let mut r = render_dom(dom0, base, opts, fonts, title, log);
+    r.js = js;
+    r
 }
 
 pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>) -> Rendered {
@@ -255,11 +315,12 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         Some(r) => paint::paint(r, fonts, bg, w, h),
         None => Canvas::new(w, h, bg),
     };
-    let (mut links, mut words) = (vec![], vec![]);
+    let (mut links, mut words, mut nodes) = (vec![], vec![], vec![]);
     if let Some(r) = &root {
         collect_hits(&dom, base, r, &mut links, &mut words);
+        collect_nodes(&dom, r, &mut nodes);
     }
-    Rendered { canvas, title, log, layout_dump, dom_html, links, words }
+    Rendered { canvas, title, log, layout_dump, dom_html, links, words, nodes, base: base.to_string(), js: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -371,4 +432,18 @@ mod tests {
 pub fn load_html(html: &str, shown_url: &str, fonts: &FontSystem, opts: RenderOptions) -> Loaded {
     let rendered = render_html(html, &Url::parse("about:blank").unwrap(), opts, fonts);
     Loaded { url: shown_url.to_string(), rendered }
+}
+
+/// Re-render after a script session changed the DOM (click, typing, timers). Keeps the session alive.
+pub fn render_update(reply: crate::js::EventReply, base: &str, prev_log: Vec<String>, js: crate::js::JsHandle, opts: RenderOptions, fonts: &FontSystem) -> Rendered {
+    let base = Url::parse(base).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+    let title = reply.dom.find_by_tag("title").map(|t| reply.dom.text_content(t).trim().to_string()).unwrap_or_default();
+    let mut log = prev_log;
+    log.extend(reply.log);
+    if log.len() > 200 {
+        log.drain(..log.len() - 200);
+    }
+    let mut r = render_dom(reply.dom, &base, opts, fonts, title, log);
+    r.js = Some(js);
+    r
 }

@@ -38,10 +38,10 @@ fn main() {
     ph.wait_idle(30000);
     ph.render().save_png(&format!("{}/phone.png", out)).unwrap();
     // open the menu (tap the three dots) and the tab switcher
-    ph.handle(Input::Click { x: 900.0 - 30.0 * 2.5, y: 30.0 * 2.5, mods: Mods::default(), middle: false });
+    ph.handle(Input::Click { x: 832.0, y: 160.0, mods: Mods::default(), middle: false });
     ph.render().save_png(&format!("{}/phone_menu.png", out)).unwrap();
     ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
-    ph.handle(Input::Click { x: 900.0 - 78.0 * 2.5, y: 30.0 * 2.5, mods: Mods::default(), middle: false });
+    ph.handle(Input::Click { x: 730.0, y: 160.0, mods: Mods::default(), middle: false });
     ph.render().save_png(&format!("{}/phone_tabs.png", out)).unwrap();
     ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
     ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
