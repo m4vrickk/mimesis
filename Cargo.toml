@@ -53,5 +53,5 @@ config_changes = "orientation|keyboardHidden|screenSize|screenLayout|smallestScr
 name = "android.permission.INTERNET"
 
 [package.metadata.android.signing.release]
-path = "$HOME/.android/debug.keystore"
+path = "debug.keystore"
 keystore_password = "android"
