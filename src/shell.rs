@@ -17,8 +17,9 @@ fn mods_of(m: ModifiersState) -> Mods {
     Mods { ctrl: m.control_key() || m.super_key(), shift: m.shift_key(), alt: m.alt_key() }
 }
 
-/// Returns (top, bottom) system-bar insets in device pixels given (window height, scale).
-pub type InsetFn = Box<dyn Fn(u32, f32) -> (f32, f32)>;
+/// Returns (top, bottom) system-bar insets in device pixels given (window height, scale);
+/// `None` when the system cannot say yet.
+pub type InsetFn = Box<dyn Fn(u32, f32) -> Option<(f32, f32)>>;
 
 pub struct Options {
     pub insets: Option<InsetFn>,
@@ -37,6 +38,8 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
     let mut app_o: Option<App> = None;
     let mut started_target = opts.initial.clone();
     let mut last_insets = (-1.0f32, -1.0f32);
+    let mut last_inset_poll: Option<Instant> = None;
+    let mut insets_known = opts.insets.is_none();
 
     let mut cursor = (0.0f32, 0.0f32);
     let mut mods = ModifiersState::empty();
@@ -45,7 +48,7 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
 
     let _ = event_loop.run(move |event, elwt| {
         let busy = app_o.as_ref().map(|a| a.busy()).unwrap_or(false);
-        elwt.set_control_flow(if busy { ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(30)) } else { ControlFlow::Wait });
+        elwt.set_control_flow(if busy || !insets_known { ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(30)) } else { ControlFlow::Wait });
         match event {
             Event::Resumed => {
                 let window = match &window_o {
@@ -89,8 +92,14 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
             Event::AboutToWait => {
                 if let (Some(app), Some(window)) = (app_o.as_mut(), window_o.as_ref()) {
                     let mut redraw = app.pump();
-                    if let Some(f) = &opts.insets {
-                        let ins = f(window.inner_size().height, window.scale_factor() as f32);
+                    let due = last_inset_poll.map_or(true, |t| t.elapsed() > Duration::from_millis(400));
+                    if let (true, Some(f)) = (due, &opts.insets) {
+                        last_inset_poll = Some(Instant::now());
+                        let scale = window.scale_factor() as f32;
+                        let got = f(window.inner_size().height, scale);
+                        insets_known = got.is_some();
+                        // until Android answers, assume the usual 24dp status bar and no navigation bar
+                        let ins = got.unwrap_or((24.0 * scale, 0.0));
                         if ins != last_insets {
                             last_insets = ins;
                             app.set_insets(ins.0, ins.1);
@@ -235,12 +244,10 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let data_dir = app.internal_data_path();
     let inset_app = app.clone();
     let event_loop = winit::event_loop::EventLoopBuilder::new().with_android_app(app).build().expect("event loop");
-    // The window extends under the status/navigation bars; leave room for them.
-    let insets: InsetFn = Box::new(move |win_h, scale| {
-        let r = inset_app.content_rect();
-        let top = if r.top > 0 { r.top as f32 } else { 34.0 * scale };
-        let bottom = if r.bottom > 0 { (win_h as f32 - r.bottom as f32).max(0.0) } else { 0.0 };
-        (top, bottom.max(14.0 * scale))
+    // The window extends under the status/navigation bars; ask Android how big they really are.
+    let insets: InsetFn = Box::new(move |_win_h, scale| {
+        let _ = scale;
+        crate::android_insets::system_insets(inset_app.vm_as_ptr(), inset_app.activity_as_ptr()).map(|(_l, top, _r, bottom)| (top as f32, bottom as f32))
     });
     run(event_loop, Options { insets: Some(insets), data_dir, profile: "default".into(), initial: None });
 }

@@ -16,4 +16,6 @@ pub mod reader;
 pub mod browser;
 pub mod ui;
 #[cfg(feature = "desktop")]
+pub mod android_insets;
+#[cfg(feature = "desktop")]
 pub mod shell;

@@ -1375,6 +1375,7 @@ dependencies = [
  "boa_engine",
  "fontdue",
  "image",
+ "jni",
  "rustls",
  "rustybuzz",
  "softbuffer",

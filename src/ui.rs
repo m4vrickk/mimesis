@@ -425,7 +425,7 @@ impl App {
                 let mut tiles = String::new();
                 let mut seen: Vec<String> = vec![];
                 let mut add = |url: &str, title: &str, tiles: &mut String| {
-                    if seen.len() >= 8 || seen.iter().any(|u| u == url) || url.starts_with("about:") {
+                    if seen.len() >= 8 || seen.iter().any(|u| u == url) || url.starts_with("about:") || title.starts_with("This page can't") {
                         return;
                     }
                     seen.push(url.to_string());
@@ -595,7 +595,9 @@ impl App {
                 self.browser.active = i;
                 self.browser.tab_mut().loading = false;
                 self.browser.replace_current(&r.loaded.url);
-                self.browser.record_visit(&r.loaded.url, &title);
+                if !title.starts_with("This page can't") {
+                    self.browser.record_visit(&r.loaded.url, &title);
+                }
                 self.browser.active = prev;
                 if i == prev {
                     self.addr = if r.loaded.url == browser::START_PAGE { String::new() } else { r.loaded.url.clone() };

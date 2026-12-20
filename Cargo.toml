@@ -13,10 +13,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 url = "2.5.9"
 winit = { version = "0.29", optional = true }
 softbuffer = { version = "0.4", optional = true }
+jni = { version = "0.21", optional = true }
 
 [features]
 default = []
-desktop = ["dep:winit", "dep:softbuffer"]
+desktop = ["dep:winit", "dep:softbuffer", "dep:jni"]
 
 [lib]
 crate-type = ["lib", "cdylib"]
