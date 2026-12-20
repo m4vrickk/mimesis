@@ -17,7 +17,11 @@ fn mods_of(m: ModifiersState) -> Mods {
     Mods { ctrl: m.control_key() || m.super_key(), shift: m.shift_key(), alt: m.alt_key() }
 }
 
+/// Returns (top, bottom) system-bar insets in device pixels given (window height, scale).
+pub type InsetFn = Box<dyn Fn(u32, f32) -> (f32, f32)>;
+
 pub struct Options {
+    pub insets: Option<InsetFn>,
     pub data_dir: Option<PathBuf>,
     pub profile: String,
     pub initial: Option<String>,
@@ -32,7 +36,7 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
     let mut surface_o: Option<softbuffer::Surface<Win, Win>> = None;
     let mut app_o: Option<App> = None;
     let mut started_target = opts.initial.clone();
-    let mut ime_on = false;
+    let mut last_insets = (-1.0f32, -1.0f32);
 
     let mut cursor = (0.0f32, 0.0f32);
     let mut mods = ModifiersState::empty();
@@ -54,6 +58,8 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
                                 .build(elwt)
                                 .expect("window"),
                         );
+                        #[cfg(not(target_os = "android"))]
+                        w.set_ime_allowed(true);
                         window_o = Some(w.clone());
                         w
                     }
@@ -82,14 +88,17 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
             }
             Event::AboutToWait => {
                 if let (Some(app), Some(window)) = (app_o.as_mut(), window_o.as_ref()) {
-                    if app.pump() {
-                        window.request_redraw();
+                    let mut redraw = app.pump();
+                    if let Some(f) = &opts.insets {
+                        let ins = f(window.inner_size().height, window.scale_factor() as f32);
+                        if ins != last_insets {
+                            last_insets = ins;
+                            app.set_insets(ins.0, ins.1);
+                            redraw = true;
+                        }
                     }
-                    // show/hide the on-screen keyboard with the focused text field
-                    let want = app.wants_text();
-                    if want != ime_on {
-                        window.set_ime_allowed(want);
-                        ime_on = want;
+                    if redraw {
+                        window.request_redraw();
                     }
                 }
             }
@@ -224,6 +233,14 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
     let data_dir = app.internal_data_path();
+    let inset_app = app.clone();
     let event_loop = winit::event_loop::EventLoopBuilder::new().with_android_app(app).build().expect("event loop");
-    run(event_loop, Options { data_dir, profile: "default".into(), initial: None });
+    // The window extends under the status/navigation bars; leave room for them.
+    let insets: InsetFn = Box::new(move |win_h, scale| {
+        let r = inset_app.content_rect();
+        let top = if r.top > 0 { r.top as f32 } else { 34.0 * scale };
+        let bottom = if r.bottom > 0 { (win_h as f32 - r.bottom as f32).max(0.0) } else { 0.0 };
+        (top, bottom.max(14.0 * scale))
+    });
+    run(event_loop, Options { insets: Some(insets), data_dir, profile: "default".into(), initial: None });
 }

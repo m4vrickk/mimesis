@@ -31,6 +31,7 @@ fn main() {
 
     // Phone: 360x780 dp at 2.5x
     let mut ph = App::new(Some(dir.join("phone")), "phone", 900, 1950, 2.5);
+    ph.set_insets(85.0, 35.0);
     ph.wait_idle(30000);
     ph.render().save_png(&format!("{}/phone_newtab.png", out)).unwrap();
     ph.go(&std::fs::canonicalize("examples/hello.html").unwrap().to_string_lossy());
@@ -42,5 +43,10 @@ fn main() {
     ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
     ph.handle(Input::Click { x: 900.0 - 78.0 * 2.5, y: 30.0 * 2.5, mods: Mods::default(), middle: false });
     ph.render().save_png(&format!("{}/phone_tabs.png", out)).unwrap();
+    ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
+    ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
+    ph.handle(Input::Click { x: 300.0, y: 85.0 + 30.0 * 2.5, mods: Mods::default(), middle: false });
+    for c in "rust lang".chars() { ph.handle(Input::Char { c, mods: Mods::default() }); }
+    ph.render().save_png(&format!("{}/phone_kb.png", out)).unwrap();
     println!("ok");
 }

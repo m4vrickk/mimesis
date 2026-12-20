@@ -13,5 +13,5 @@ fn main() {
         }
     }
     let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
-    mimesis::shell::run(event_loop, mimesis::shell::Options { data_dir: None, profile, initial });
+    mimesis::shell::run(event_loop, mimesis::shell::Options { insets: None, data_dir: None, profile, initial });
 }

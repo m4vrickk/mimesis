@@ -141,6 +141,17 @@ enum Focus {
 
 const MENU_ITEMS: &[&str] = &["New tab", "Reopen closed tab", "Bookmarks", "History", "Session and closed tabs", "Find in page", "Reader mode", "Zoom in", "Zoom out", "Close duplicate tabs", "Settings", "About Mimi"];
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kk {
+    Ch(char),
+    Shift,
+    Back,
+    Sym,
+    Space,
+    Go,
+    Gap,
+}
+
 pub struct App {
     pub browser: Browser,
     profile: Profile,
@@ -165,6 +176,11 @@ pub struct App {
     menu_open: bool,
     tabs_open: bool,
     tabs_scroll: f32,
+    /// System bars (device px): status bar on top, navigation bar at the bottom.
+    inset_top: f32,
+    inset_bottom: f32,
+    kb_shift: bool,
+    kb_sym: bool,
     last_size_requested: (u32, u32),
 }
 
@@ -177,7 +193,7 @@ impl App {
         let (resp_tx, resp_rx) = channel();
         spawn_worker(req_rx, resp_tx);
         let fonts = FontSystem::load_system().expect("no fonts available");
-        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, last_size_requested: (0, 0) };
+        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, last_size_requested: (0, 0) };
         app.load_active();
         app
     }
@@ -191,6 +207,92 @@ impl App {
     fn s(&self) -> f32 {
         self.scale
     }
+    /// System bar sizes in device pixels (top status bar, bottom navigation bar).
+    pub fn set_insets(&mut self, top: f32, bottom: f32) {
+        self.inset_top = top.max(0.0);
+        self.inset_bottom = bottom.max(0.0);
+    }
+
+    fn kb_visible(&self) -> bool {
+        self.mobile() && self.focus != Focus::Page
+    }
+    fn kb_row_h(&self) -> f32 {
+        50.0 * self.s()
+    }
+    fn kb_h(&self) -> f32 {
+        5.0 * self.kb_row_h() + 10.0 * self.s() + self.inset_bottom
+    }
+    fn kb_top(&self) -> f32 {
+        self.h as f32 - self.kb_h()
+    }
+    /// Key rows as (kind, weight); built per layer (letters / symbols).
+    fn kb_rows(&self) -> Vec<Vec<(Kk, f32)>> {
+        let ch = |s: &str| -> Vec<(Kk, f32)> { s.chars().map(|c| (Kk::Ch(c), 1.0)).collect() };
+        let mut r = vec![ch("1234567890")];
+        if self.kb_sym {
+            r.push(ch("@#$%&-_+()"));
+            r.push(ch("!'\":;/?=~*"));
+            let mut r3 = vec![(Kk::Ch(','), 1.0)];
+            r3.extend(ch("<>[]{}|"));
+            r3.push((Kk::Back, 1.5));
+            r.push(r3);
+        } else {
+            r.push(ch("qwertyuiop"));
+            let mut r2 = vec![(Kk::Gap, 0.5)];
+            r2.extend(ch("asdfghjkl"));
+            r2.push((Kk::Gap, 0.5));
+            r.push(r2);
+            let mut r3 = vec![(Kk::Shift, 1.5)];
+            r3.extend(ch("zxcvbnm"));
+            r3.push((Kk::Back, 1.5));
+            r.push(r3);
+        }
+        r.push(vec![(Kk::Sym, 1.5), (Kk::Ch('/'), 1.0), (Kk::Space, 4.0), (Kk::Ch('.'), 1.0), (Kk::Go, 1.8)]);
+        r
+    }
+    fn kb_keys(&self) -> Vec<(Rect, Kk)> {
+        let s = self.s();
+        let (pad, gap) = (4.0 * s, 5.0 * s);
+        let mut out = vec![];
+        for (ri, row) in self.kb_rows().iter().enumerate() {
+            let n = row.len() as f32;
+            let total: f32 = row.iter().map(|k| k.1).sum();
+            let unit = (self.w as f32 - 2.0 * pad - gap * (n - 1.0)) / total;
+            let y = self.kb_top() + 5.0 * s + ri as f32 * self.kb_row_h();
+            let mut x = pad;
+            for (k, wt) in row {
+                let w = unit * wt;
+                if *k != Kk::Gap {
+                    out.push((Rect { x, y, w, h: self.kb_row_h() - gap }, *k));
+                }
+                x += w + gap;
+            }
+        }
+        out
+    }
+    fn kb_press(&mut self, k: Kk) {
+        let none = Mods::default();
+        match k {
+            Kk::Ch(c) => {
+                let c = if self.kb_shift && !self.kb_sym { c.to_ascii_uppercase() } else { c };
+                self.chr(c, none);
+                self.kb_shift = false;
+            }
+            Kk::Space => {
+                self.chr(' ', none);
+            }
+            Kk::Back => {
+                self.key(Key::Backspace, none);
+            }
+            Kk::Go => {
+                self.key(Key::Enter, none);
+            }
+            Kk::Shift => self.kb_shift = !self.kb_shift,
+            Kk::Sym => self.kb_sym = !self.kb_sym,
+            Kk::Gap => {}
+        }
+    }
+
     /// Phone-sized window: one toolbar row, tab switcher instead of a tab strip.
     fn mobile(&self) -> bool {
         self.w as f32 / self.s() < 720.0
@@ -200,7 +302,7 @@ impl App {
         self.focus != Focus::Page
     }
     fn tab_h(&self) -> f32 {
-        if self.mobile() { 0.0 } else { 36.0 * self.s() }
+        if self.mobile() { self.inset_top } else { 36.0 * self.s() }
     }
     fn bar_h(&self) -> f32 {
         if self.mobile() { 60.0 * self.s() } else { 46.0 * self.s() }
@@ -242,7 +344,7 @@ impl App {
         self.tab_h() + self.bar_h() + self.find_h()
     }
     fn viewport_h(&self) -> f32 {
-        (self.h as f32 - self.content_top()).max(1.0)
+        (self.h as f32 - self.content_top() - if self.mobile() { self.inset_bottom } else { 0.0 }).max(1.0)
     }
 
     fn tab_rects(&self) -> Vec<Rect> {
@@ -270,7 +372,7 @@ impl App {
         if self.mobile() {
             let x = 10.0 * s;
             let right = self.w as f32 - 8.0 * s - 38.0 * s - 42.0 * s - 6.0 * s;
-            return Rect { x, y: (self.bar_h() - 44.0 * s) / 2.0, w: (right - x).max(40.0), h: 44.0 * s };
+            return Rect { x, y: self.tab_h() + (self.bar_h() - 44.0 * s) / 2.0, w: (right - x).max(40.0), h: 44.0 * s };
         }
         let x = 8.0 * s + 3.0 * 38.0 * s + 4.0 * s;
         let right = self.w as f32 - 8.0 * s - 76.0 * s;
@@ -286,7 +388,7 @@ impl App {
     fn menu_btn_rect(&self) -> Rect {
         let s = self.s();
         if self.mobile() {
-            return Rect { x: self.w as f32 - 8.0 * s - 38.0 * s, y: (self.bar_h() - 40.0 * s) / 2.0, w: 38.0 * s, h: 40.0 * s };
+            return Rect { x: self.w as f32 - 8.0 * s - 38.0 * s, y: self.tab_h() + (self.bar_h() - 40.0 * s) / 2.0, w: 38.0 * s, h: 40.0 * s };
         }
         Rect { x: self.w as f32 - 8.0 * s - 34.0 * s, y: self.tab_h() + 5.0 * s, w: 34.0 * s, h: 34.0 * s }
     }
@@ -627,6 +729,16 @@ impl App {
             }
             return true;
         }
+        // On-screen keyboard (phone layout)
+        if self.kb_visible() && y >= self.kb_top() {
+            for (r, k) in self.kb_keys() {
+                if Self::inside(r, x, y) {
+                    self.kb_press(k);
+                    break;
+                }
+            }
+            return true;
+        }
         // Tab switcher (phone layout)
         if self.mobile() && Self::inside(self.tabs_btn_rect(), x, y) {
             self.tabs_open = !self.tabs_open;
@@ -680,7 +792,7 @@ impl App {
                     return true;
                 }
             }
-            if Self::inside(self.newtab_rect(), x, y) {
+            if !self.mobile() && Self::inside(self.newtab_rect(), x, y) {
                 self.browser.new_tab(None);
                 self.after_tab_change();
             }
@@ -1126,7 +1238,7 @@ impl App {
 
         // tab strip (desktop layout only)
         let mobile = self.mobile();
-        c.fill_rect(Rect { x: 0.0, y: 0.0, w: self.w as f32, h: self.tab_h() }, BG, None, 1.0);
+        c.fill_rect(Rect { x: 0.0, y: 0.0, w: self.w as f32, h: self.tab_h() }, if mobile { TOOLBAR } else { BG }, None, 1.0);
         let strip: Vec<Rect> = if mobile { vec![] } else { self.tab_rects() };
         for (i, r) in strip.iter().enumerate() {
             let t = &self.browser.tabs[i];
@@ -1227,6 +1339,50 @@ impl App {
                 };
                 let dim = mobile && ((i == 0 && !tab.can_back()) || (i == 1 && !tab.can_forward()));
                 self.label(&mut c, &label, r.x + 16.0 * s, r.y + r.h / 2.0, if mobile { 16.0 * s } else { 14.0 * s }, if dim { BORDER } else { TEXT }, false, None);
+            }
+        }
+
+        // bottom system bar area + on-screen keyboard
+        if mobile && self.inset_bottom > 0.0 && !self.kb_visible() {
+            c.fill_rect(Rect { x: 0.0, y: self.h as f32 - self.inset_bottom, w: self.w as f32, h: self.inset_bottom }, TOOLBAR, None, 1.0);
+        }
+        if self.kb_visible() {
+            c.fill_rect(Rect { x: 0.0, y: self.kb_top(), w: self.w as f32, h: self.kb_h() }, SURFACE, None, 1.0);
+            c.fill_rect(Rect { x: 0.0, y: self.kb_top(), w: self.w as f32, h: 1.0 }, BORDER, None, 1.0);
+            for (r, k) in self.kb_keys() {
+                let special = !matches!(k, Kk::Ch(_) | Kk::Space);
+                let bg = match k {
+                    Kk::Go => ACCENT,
+                    Kk::Shift if self.kb_shift => ACCENT,
+                    _ if special => FIELD_HI,
+                    _ => FIELD,
+                };
+                c.fill_rrect(r, 9.0 * s, bg, None, 1.0);
+                let fg = if matches!(k, Kk::Go) || (matches!(k, Kk::Shift) && self.kb_shift) { BG } else { TEXT };
+                match k {
+                    Kk::Back => {
+                        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                        c.line(cx - 9.0 * s, cy, cx + 7.0 * s, cy, 2.0 * s, fg);
+                        c.line(cx - 9.0 * s, cy, cx - 3.0 * s, cy - 6.0 * s, 2.0 * s, fg);
+                        c.line(cx - 9.0 * s, cy, cx - 3.0 * s, cy + 6.0 * s, 2.0 * s, fg);
+                    }
+                    Kk::Shift => {
+                        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                        c.polygon(&[(cx, cy - 9.0 * s), (cx + 9.0 * s, cy + 1.0 * s), (cx + 4.0 * s, cy + 1.0 * s), (cx + 4.0 * s, cy + 8.0 * s), (cx - 4.0 * s, cy + 8.0 * s), (cx - 4.0 * s, cy + 1.0 * s), (cx - 9.0 * s, cy + 1.0 * s)], fg);
+                    }
+                    _ => {
+                        let label = match k {
+                            Kk::Ch(ch) => (if self.kb_shift && !self.kb_sym { ch.to_ascii_uppercase() } else { ch }).to_string(),
+                            Kk::Space => "space".to_string(),
+                            Kk::Go => "Go".to_string(),
+                            Kk::Sym => if self.kb_sym { "abc".to_string() } else { "?123".to_string() },
+                            _ => String::new(),
+                        };
+                        let px = if label.chars().count() > 1 { 15.0 * s } else { 21.0 * s };
+                        let wd = Canvas::text_width(&self.fonts, &label, px, false);
+                        self.label(&mut c, &label, r.x + (r.w - wd) / 2.0, r.y + r.h / 2.0, px, if k == Kk::Space { MUTED } else { fg }, matches!(k, Kk::Go), None);
+                    }
+                }
             }
         }
 
@@ -1377,6 +1533,34 @@ mod tests {
         assert!(!app.wants_text());
         let c = app.render();
         assert_eq!((c.w, c.h), (900, 1950));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn phone_keyboard_types_into_address_and_respects_insets() {
+        let (mut app, dir) = temp_app("kb");
+        app.handle(Input::Resize { w: 900, h: 1950, scale: 2.5 });
+        app.set_insets(85.0, 35.0);
+        assert!(app.addr_rect().y >= 85.0, "toolbar must sit below the status bar");
+        assert!(app.content_top() > 85.0);
+        let a = app.addr_rect();
+        app.handle(Input::Click { x: a.x + 100.0, y: a.y + 10.0, mods: Mods::default(), middle: false });
+        assert!(app.kb_visible());
+        let tap = |app: &mut App, k: Kk| {
+            let r = app.kb_keys().into_iter().find(|(_, kk)| *kk == k).expect("key").0;
+            app.handle(Input::Click { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, mods: Mods::default(), middle: false });
+        };
+        tap(&mut app, Kk::Shift);
+        tap(&mut app, Kk::Ch('r'));
+        tap(&mut app, Kk::Ch('u'));
+        tap(&mut app, Kk::Ch('s'));
+        tap(&mut app, Kk::Ch('t'));
+        assert_eq!(app.addr, "Rust");
+        tap(&mut app, Kk::Back);
+        assert_eq!(app.addr, "Rus");
+        tap(&mut app, Kk::Sym);
+        tap(&mut app, Kk::Ch('@'));
+        assert_eq!(app.addr, "Rus@");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
