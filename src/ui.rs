@@ -133,11 +133,17 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
                 Source::Html { html, url } => (Some(page::load_html(&html, &url, &fonts, req.opts)), After::default()),
                 Source::Event { js, kind, base, log, url, follow } => {
                     let reply = match &kind {
-                        EventKind::Click { node, x, y } => js.event(*node as i64, "click", &format!("{{\"clientX\":{},\"clientY\":{},\"button\":0}}", x, y)),
+                        EventKind::Click { node, x, y } => {
+                            // a link tap only waits briefly for a cancelling handler
+                            let wait = std::time::Duration::from_millis(if follow.is_some() { 350 } else { 2500 });
+                            js.event(*node as i64, "click", &format!("{{\"clientX\":{},\"clientY\":{},\"button\":0}}", x, y), wait)
+                        }
                         EventKind::Input { node, op, text } => js.input(*node as i64, op, text),
                         EventKind::Submit { node } => js.submit(*node as i64),
                     };
                     match reply {
+                        // navigating away anyway: rendering the old page again would just waste seconds
+                        Some(r) if follow.is_some() && !r.prevented && r.nav.is_none() => (None, After { update: true, prevented: false, nav: None, follow }),
                         Some(r) => {
                             let nav = r.nav.clone().and_then(|n| url::Url::parse(&base).ok().and_then(|b| b.join(&n).ok()).map(|u| u.to_string()));
                             let after = After { update: true, prevented: r.prevented, nav, follow };

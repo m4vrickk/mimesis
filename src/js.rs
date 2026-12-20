@@ -21,6 +21,8 @@ struct Host {
     location: String,
     vw: f32,
     vh: f32,
+    /// `location.href = ...` / `location.assign(...)` from a script
+    pending_nav: Option<String>,
 }
 
 thread_local! {
@@ -88,6 +90,11 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
         "ua" => return Ok(s(net::user_agent())),
         "vw" => return Ok(s(with_host(|h| h.vw.to_string()))),
         "vh" => return Ok(s(with_host(|h| h.vh.to_string()))),
+        "navigate" => {
+            let u = arg_str(args, 1, ctx)?;
+            with_host(|h| h.pending_nav = Some(u));
+            return Ok(JsValue::undefined());
+        }
         "log" => {
             let lvl = arg_str(args, 1, ctx)?;
             let msg = arg_str(args, 2, ctx)?;
@@ -272,22 +279,24 @@ pub enum JsCmd {
 pub struct JsHandle(Sender<JsCmd>);
 
 impl JsHandle {
-    fn ask(&self, mk: impl FnOnce(Sender<EventReply>) -> JsCmd) -> Option<EventReply> {
+    fn ask(&self, wait: Duration, mk: impl FnOnce(Sender<EventReply>) -> JsCmd) -> Option<EventReply> {
         let (tx, rx) = channel();
         self.0.send(mk(tx)).ok()?;
-        rx.recv_timeout(Duration::from_secs(8)).ok()
+        rx.recv_timeout(wait).ok()
     }
-    pub fn event(&self, node: i64, ty: &str, detail: &str) -> Option<EventReply> {
-        self.ask(|reply| JsCmd::Event { node, ty: ty.into(), detail: detail.into(), reply })
+    /// A slow page script must never make a tap feel dead: after `wait` the caller carries on
+    /// as if no handler had cancelled the click.
+    pub fn event(&self, node: i64, ty: &str, detail: &str, wait: Duration) -> Option<EventReply> {
+        self.ask(wait, |reply| JsCmd::Event { node, ty: ty.into(), detail: detail.into(), reply })
     }
     pub fn input(&self, node: i64, op: &str, text: &str) -> Option<EventReply> {
-        self.ask(|reply| JsCmd::Input { node, op: op.into(), text: text.into(), reply })
+        self.ask(Duration::from_secs(3), |reply| JsCmd::Input { node, op: op.into(), text: text.into(), reply })
     }
     pub fn submit(&self, node: i64) -> Option<EventReply> {
-        self.ask(|reply| JsCmd::Submit { node, reply })
+        self.ask(Duration::from_secs(2), |reply| JsCmd::Submit { node, reply })
     }
     pub fn tick(&self) -> Option<EventReply> {
-        self.ask(|reply| JsCmd::Tick { reply })
+        self.ask(Duration::from_secs(2), |reply| JsCmd::Tick { reply })
     }
 }
 
@@ -333,10 +342,11 @@ fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, so
         return None;
     }
     let dom = dom.take()?;
-    HOST.with(|h| *h.borrow_mut() = Some(Host { dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1 }));
+    HOST.with(|h| *h.borrow_mut() = Some(Host { dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
     let mut ctx = Context::default();
     let _ = ctx.register_global_callable(js_string!("__native"), 1, NativeFunction::from_fn_ptr(native));
     eval(&mut ctx, "prelude", include_str!("prelude.js"));
+    eval(&mut ctx, "prelude2", include_str!("prelude2.js"));
     for (name, code) in sources {
         eval(&mut ctx, name, code);
         let _ = ctx.run_jobs();
@@ -400,7 +410,7 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Opt
             let (dom, log) = snapshot();
             let (flag, nav) = out.split_once('|').unwrap_or(("0", ""));
             let prevented = flag == "1";
-            let nav = Some(nav.to_string()).filter(|n| !n.is_empty());
+            let nav = Some(nav.to_string()).filter(|n| !n.is_empty()).or_else(|| with_host(|h| h.pending_nav.take()));
             let _ = reply.send(EventReply { dom, log, prevented, nav });
         }
     });

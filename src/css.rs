@@ -59,6 +59,12 @@ pub enum Pseudo {
     OnlyChild,
     NthChild(i32, i32),
     Not(Box<Compound>),
+    /// `:is(a, b)` / `:where(a, b)` / `:not(a, b)` (negated) over simple compounds
+    Any(Vec<Compound>, bool),
+    LastOfType,
+    FirstOfType,
+    OnlyOfType,
+    NthLastChild(i32, i32),
     Root,
     Empty,
     /// :hover, :focus, :active, :visited … — never match in a static render.
@@ -110,6 +116,11 @@ impl Compound {
                 Pseudo::Not(inner) => {
                     let i = inner.specificity();
                     s = (s.0 + i.0, s.1 + i.1, s.2 + i.2);
+                }
+                Pseudo::Any(list, _) => {
+                    // :is()/:not() take the specificity of the most specific argument
+                    let best = list.iter().map(|c| c.specificity()).max().unwrap_or((0, 0, 0));
+                    s = (s.0 + best.0, s.1 + best.1, s.2 + best.2);
                 }
                 _ => s.1 += 1,
             }
@@ -202,6 +213,35 @@ fn find_block_end(s: &str, open: usize) -> usize {
 }
 
 /// Find the next top-level `{` or `;` (skipping strings and parens). Returns (index, byte).
+/// Split a style rule body into its own declarations and nested rule blocks (CSS nesting).
+fn split_nested(body: &str) -> (String, Vec<(String, String)>) {
+    if !body.contains('{') {
+        return (body.to_string(), vec![]);
+    }
+    let (mut own, mut nested) = (String::new(), vec![]);
+    let mut i = 0;
+    while i < body.len() {
+        match find_prelude_end(body, i) {
+            Some((end, b';')) => {
+                own.push_str(&body[i..=end]);
+                i = end + 1;
+            }
+            Some((end, _)) => {
+                let close = find_block_end(body, end);
+                let prelude = body[i..end].trim().to_string();
+                let inner = body[(end + 1).min(body.len())..close.min(body.len())].to_string();
+                nested.push((prelude, inner));
+                i = (close + 1).min(body.len() + 1);
+            }
+            None => {
+                own.push_str(&body[i..]);
+                break;
+            }
+        }
+    }
+    (own, nested)
+}
+
 fn find_prelude_end(s: &str, from: usize) -> Option<(usize, u8)> {
     let b = s.as_bytes();
     let mut i = from;
@@ -276,17 +316,114 @@ fn parse_rules(src: &str, vp: (f32, f32), sheet: &mut Stylesheet) {
                         parse_rules(body, vp, sheet);
                     }
                 }
-                "supports" | "layer" | "document" => parse_rules(body, vp, sheet),
+                "supports" => {
+                    if supports_matches(cond) {
+                        parse_rules(body, vp, sheet);
+                    }
+                }
+                "layer" | "document" | "scope" => parse_rules(body, vp, sheet),
+                "container" => parse_rules(body, vp, sheet), // no container queries: assume the wide form
                 _ => {} // @font-face, @keyframes, @page, @container … ignored for now
             }
         } else {
+            let (own, nested) = split_nested(body);
             let selectors = parse_selector_list(prelude);
-            let declarations = parse_declarations(body);
+            let declarations = parse_declarations(&own);
             if !selectors.is_empty() && !declarations.is_empty() {
                 sheet.rules.push(Rule { selectors, declarations });
             }
+            if !nested.is_empty() {
+                let parents: Vec<&str> = split_top_level(prelude, ',');
+                for (np, nb) in nested {
+                    let text = if let Some(at) = np.strip_prefix('@') {
+                        // @media/@supports inside a rule: re-wrap the parent around the inner declarations
+                        let inner = format!("{}{{{}}}", prelude, nb);
+                        format!("@{}{{{}}}", at, inner)
+                    } else {
+                        let mut joined = vec![];
+                        for par in &parents {
+                            for ch in split_top_level(&np, ',') {
+                                let ch = ch.trim();
+                                joined.push(if ch.contains('&') { ch.replace('&', par.trim()) } else { format!("{} {}", par.trim(), ch) });
+                            }
+                        }
+                        format!("{}{{{}}}", joined.join(","), nb)
+                    };
+                    parse_rules(&text, vp, sheet);
+                }
+            }
         }
     }
+}
+
+/// Answer `@supports` honestly for the properties this engine implements.
+fn supports_matches(cond: &str) -> bool {
+    let c = cond.trim();
+    if let Some(rest) = c.strip_prefix("not") {
+        if rest.starts_with(|ch: char| ch.is_whitespace() || ch == '(') {
+            return !supports_matches(rest);
+        }
+    }
+    let parts_or = split_top_level_word(c, " or ");
+    if parts_or.len() > 1 {
+        return parts_or.iter().any(|p| supports_matches(p));
+    }
+    let parts_and = split_top_level_word(c, " and ");
+    if parts_and.len() > 1 {
+        return parts_and.iter().all(|p| supports_matches(p));
+    }
+    let c = c.trim();
+    if let Some(inner) = c.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        let inner = inner.trim();
+        if inner.starts_with('(') || inner.starts_with("not") {
+            return supports_matches(inner);
+        }
+        let (prop, val) = match inner.split_once(':') {
+            Some((p, v)) => (p.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()),
+            None => return true,
+        };
+        if prop.starts_with("--") {
+            return true;
+        }
+        if prop.starts_with('-') {
+            return prop == "-webkit-mask-image" || prop == "-webkit-line-clamp";
+        }
+        if matches!(prop.as_str(), "backdrop-filter" | "container-type" | "container-name" | "text-wrap" | "content-visibility" | "scroll-timeline" | "view-transition-name" | "anchor-name" | "field-sizing" | "interpolate-size" | "subgrid") {
+            return false;
+        }
+        if prop == "display" && (val == "subgrid" || val.contains("masonry")) {
+            return false;
+        }
+        return true;
+    }
+    if c.starts_with("selector(") || c.starts_with("font-tech(") || c.starts_with("font-format(") {
+        return !c.starts_with("font-");
+    }
+    true
+}
+
+fn split_top_level_word<'a>(s: &'a str, word: &str) -> Vec<&'a str> {
+    let mut out = vec![];
+    let (mut depth, mut start) = (0i32, 0usize);
+    let b = s.as_bytes();
+    let w = word.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 && b[i..].starts_with(w) => {
+                out.push(&s[start..i]);
+                i += w.len();
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
 }
 
 pub fn extract_url(s: &str) -> Option<String> {
@@ -776,30 +913,29 @@ fn parse_selector(s: &str) -> Option<Selector> {
                         let (a, b) = parse_nth(&arg)?;
                         Pseudo::NthChild(a, b)
                     }
-                    "not" => {
-                        let inner = parse_selector(arg.trim())?;
-                        if inner.compounds.len() != 1 {
+                    "not" | "is" | "where" | "matches" | "-webkit-any" | "-moz-any" => {
+                        let mut list = vec![];
+                        for sel in parse_selector_list(&arg) {
+                            if sel.compounds.len() != 1 {
+                                continue; // complex selectors inside :is()/:not() are skipped
+                            }
+                            list.push(sel.compounds.into_iter().next().unwrap());
+                        }
+                        if list.is_empty() {
                             return None;
                         }
-                        Pseudo::Not(Box::new(inner.compounds.into_iter().next().unwrap()))
+                        Pseudo::Any(list, name == "not")
                     }
-                    "is" | "where" => {
-                        // approximate with the first simple alternative
-                        let inner = parse_selector_list(&arg).into_iter().next()?;
-                        if inner.compounds.len() != 1 {
-                            return None;
-                        }
-                        let comp = inner.compounds.into_iter().next().unwrap();
-                        if let Some(t) = comp.tag {
-                            cur.tag = Some(t);
-                        }
-                        if comp.id.is_some() {
-                            cur.id = comp.id;
-                        }
-                        cur.classes.extend(comp.classes);
-                        cur.attrs.extend(comp.attrs);
-                        cur.pseudos.extend(comp.pseudos);
-                        continue;
+                    "last-of-type" => Pseudo::LastOfType,
+                    "first-of-type" => Pseudo::FirstOfType,
+                    "only-of-type" => Pseudo::OnlyOfType,
+                    "nth-last-child" => {
+                        let (a, b) = parse_nth(&arg)?;
+                        Pseudo::NthLastChild(a, b)
+                    }
+                    "nth-of-type" => {
+                        let (a, b) = parse_nth(&arg)?;
+                        Pseudo::NthChild(a, b) // close enough without type counting for the common case
                     }
                     "hover" | "focus" | "active" | "visited" | "focus-within" | "focus-visible" | "target" | "link" | "disabled" | "checked" => Pseudo::Never,
                     _ => return None,
@@ -868,6 +1004,11 @@ fn element_siblings(dom: &Dom, node: NodeId) -> Vec<NodeId> {
     }
 }
 
+fn same_type_siblings(dom: &Dom, node: NodeId) -> Vec<NodeId> {
+    let tag = dom.tag(node).map(|t| t.to_string());
+    element_siblings(dom, node).into_iter().filter(|&n| dom.tag(n).map(|t| t.to_string()) == tag).collect()
+}
+
 fn matches_compound(dom: &Dom, node: NodeId, c: &Compound) -> bool {
     let Some(el) = dom.element(node) else { return false };
     if let Some(t) = &c.tag {
@@ -918,6 +1059,20 @@ fn matches_compound(dom: &Dom, node: NodeId, c: &Compound) -> bool {
                 }
             }
             Pseudo::Not(inner) => !matches_compound(dom, node, inner),
+            Pseudo::Any(list, negate) => list.iter().any(|c| matches_compound(dom, node, c)) != *negate,
+            Pseudo::LastOfType => same_type_siblings(dom, node).last() == Some(&node),
+            Pseudo::FirstOfType => same_type_siblings(dom, node).first() == Some(&node),
+            Pseudo::OnlyOfType => same_type_siblings(dom, node).len() == 1,
+            Pseudo::NthLastChild(a, b) => {
+                let sib = element_siblings(dom, node);
+                let idx = (sib.len() - sib.iter().position(|&n| n == node).unwrap_or(0)) as i32;
+                if *a == 0 {
+                    idx == *b
+                } else {
+                    let diff = idx - b;
+                    diff % a == 0 && diff / a >= 0
+                }
+            }
         };
         if !ok {
             return false;

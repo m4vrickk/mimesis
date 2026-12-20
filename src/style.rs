@@ -13,6 +13,10 @@ pub enum Length {
     Percent(f32),
     /// `calc()` reduced to `percent% + px`.
     Calc(f32, f32),
+    /// `clamp(lo, v, hi)`, each as `(percent, px)`
+    Clamp((f32, f32), (f32, f32), (f32, f32)),
+    /// `min(a, b)` / `max(a, b)` (bool: is max)
+    MinMax((f32, f32), (f32, f32), bool),
 }
 
 impl Length {
@@ -22,6 +26,14 @@ impl Length {
             Length::Px(p) => Some(p),
             Length::Percent(p) => Some(p * basis / 100.0),
             Length::Calc(p, px) => Some(p * basis / 100.0 + px),
+            Length::Clamp(lo, v, hi) => {
+                let f = |t: (f32, f32)| t.0 * basis / 100.0 + t.1;
+                Some(f(v).max(f(lo)).min(f(hi).max(f(lo))))
+            }
+            Length::MinMax(a, b, is_max) => {
+                let f = |t: (f32, f32)| t.0 * basis / 100.0 + t.1;
+                Some(if is_max { f(a).max(f(b)) } else { f(a).min(f(b)) })
+            }
         }
     }
     pub fn px_or(self, basis: f32, default: f32) -> f32 {
@@ -325,10 +337,18 @@ fn parse_length(value: &str, lc: &LenCtx) -> Option<Length> {
         let (p, px) = eval_calc(inner, lc)?;
         return Some(if p == 0.0 { Length::Px(px) } else { Length::Calc(p, px) });
     }
-    if let Some(inner) = v.strip_prefix("min(").or_else(|| v.strip_prefix("max(")).or_else(|| v.strip_prefix("clamp(")).and_then(|s| s.strip_suffix(')')) {
-        // approximate: pick the first resolvable argument
-        let first = css::split_top_level(inner, ',').into_iter().next()?;
-        return parse_length(first, lc);
+    let fname = ["min(", "max(", "clamp("].into_iter().find(|f| v.starts_with(f));
+    if let (Some(f), Some(inner)) = (fname, v.strip_prefix("min(").or_else(|| v.strip_prefix("max(")).or_else(|| v.strip_prefix("clamp(")).and_then(|s| s.strip_suffix(')'))) {
+        let args: Vec<(f32, f32)> = css::split_top_level(inner, ',').into_iter().filter_map(|a| eval_calc(a.trim(), lc)).collect();
+        return match (f, args.as_slice()) {
+            ("clamp(", [lo, v, hi]) => Some(Length::Clamp(*lo, *v, *hi)),
+            ("min(", [a, rest @ ..]) | ("max(", [a, rest @ ..]) if !rest.is_empty() => {
+                // fold longer lists pairwise by keeping the first two (a good approximation for min/max of 3+)
+                Some(Length::MinMax(*a, rest[0], f == "max("))
+            }
+            ("min(", [a]) | ("max(", [a]) => Some(if a.0 == 0.0 { Length::Px(a.1) } else { Length::Calc(a.0, a.1) }),
+            _ => None,
+        };
     }
     let (n, unit) = parse_number_unit(&v)?;
     Some(match unit {
@@ -397,6 +417,7 @@ fn eval_calc(expr: &str, lc: &LenCtx) -> Option<(f32, f32)> {
             Length::Px(p) => Some(V(0.0, p, false)),
             Length::Percent(p) => Some(V(p, 0.0, false)),
             Length::Calc(p, px) => Some(V(p, px, false)),
+            Length::Clamp(..) | Length::MinMax(..) => None,
             Length::Auto => None,
         }
     }
@@ -460,6 +481,7 @@ fn parse_font_size(value: &str, parent: f32, lc: &LenCtx) -> Option<f32> {
                 Length::Px(p) => p,
                 Length::Percent(p) => parent * p / 100.0,
                 Length::Calc(p, px) => parent * p / 100.0 + px,
+                l @ (Length::Clamp(..) | Length::MinMax(..)) => l.resolve(parent).unwrap_or(0.0),
                 Length::Auto => return None,
             }
         }
