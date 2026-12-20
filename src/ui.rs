@@ -43,6 +43,8 @@ pub enum Key {
     Home,
     End,
     F5,
+    /// Android system Back.
+    Back,
 }
 
 #[derive(Clone, Debug)]
@@ -110,14 +112,17 @@ struct PageView {
 // Theme
 // ---------------------------------------------------------------------------
 
-const BG: Color = Color { r: 222, g: 225, b: 232, a: 255 };
-const TOOLBAR: Color = Color { r: 247, g: 248, b: 250, a: 255 };
-const TEXT: Color = Color { r: 28, g: 28, b: 40, a: 255 };
-const MUTED: Color = Color { r: 110, g: 115, b: 135, a: 255 };
-const ACCENT: Color = Color { r: 59, g: 108, b: 246, a: 255 };
-const FIELD: Color = Color { r: 233, g: 236, b: 243, a: 255 };
+const BG: Color = Color { r: 21, g: 20, b: 26, a: 255 };
+const TOOLBAR: Color = Color { r: 28, g: 27, b: 34, a: 255 };
+const TEXT: Color = Color { r: 251, g: 251, b: 254, a: 255 };
+const MUTED: Color = Color { r: 166, g: 166, b: 182, a: 255 };
+const ACCENT: Color = Color { r: 135, g: 165, b: 255, a: 255 };
+const FIELD: Color = Color { r: 43, g: 42, b: 51, a: 255 };
+const FIELD_HI: Color = Color { r: 66, g: 65, b: 77, a: 255 };
+const SURFACE: Color = Color { r: 35, g: 34, b: 42, a: 255 };
+const SEL: Color = Color { r: 58, g: 78, b: 140, a: 255 };
 const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
-const BORDER: Color = Color { r: 205, g: 209, b: 220, a: 255 };
+const BORDER: Color = Color { r: 62, g: 61, b: 73, a: 255 };
 const FIND_HIT: Color = Color { r: 255, g: 213, b: 0, a: 110 };
 const FIND_CUR: Color = Color { r: 255, g: 140, b: 0, a: 150 };
 
@@ -158,6 +163,8 @@ pub struct App {
     sugg_sel: Option<usize>,
     find: Option<FindState>,
     menu_open: bool,
+    tabs_open: bool,
+    tabs_scroll: f32,
     last_size_requested: (u32, u32),
 }
 
@@ -170,7 +177,7 @@ impl App {
         let (resp_tx, resp_rx) = channel();
         spawn_worker(req_rx, resp_tx);
         let fonts = FontSystem::load_system().expect("no fonts available");
-        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, last_size_requested: (0, 0) };
+        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, last_size_requested: (0, 0) };
         app.load_active();
         app
     }
@@ -184,11 +191,49 @@ impl App {
     fn s(&self) -> f32 {
         self.scale
     }
+    /// Phone-sized window: one toolbar row, tab switcher instead of a tab strip.
+    fn mobile(&self) -> bool {
+        self.w as f32 / self.s() < 720.0
+    }
+    /// An on-screen keyboard is wanted (address or find field focused).
+    pub fn wants_text(&self) -> bool {
+        self.focus != Focus::Page
+    }
     fn tab_h(&self) -> f32 {
-        36.0 * self.s()
+        if self.mobile() { 0.0 } else { 36.0 * self.s() }
     }
     fn bar_h(&self) -> f32 {
-        46.0 * self.s()
+        if self.mobile() { 60.0 * self.s() } else { 46.0 * self.s() }
+    }
+    fn menu_list(&self) -> Vec<&'static str> {
+        if self.mobile() {
+            let mut v = vec!["Back", "Forward", "Reload", "Bookmark this page"];
+            v.extend_from_slice(MENU_ITEMS);
+            v
+        } else {
+            MENU_ITEMS.to_vec()
+        }
+    }
+    fn item_h(&self) -> f32 {
+        if self.mobile() { 42.0 * self.s() } else { 34.0 * self.s() }
+    }
+    fn tabs_btn_rect(&self) -> Rect {
+        let s = self.s();
+        let m = self.menu_btn_rect();
+        Rect { x: m.x - 42.0 * s, y: m.y, w: 40.0 * s, h: m.h }
+    }
+    fn card_rect(&self, i: usize) -> Rect {
+        let s = self.s();
+        Rect { x: 12.0 * s, y: self.content_top() + 64.0 * s + i as f32 * 78.0 * s - self.tabs_scroll, w: self.w as f32 - 24.0 * s, h: 70.0 * s }
+    }
+    fn card_close_rect(&self, i: usize) -> Rect {
+        let c = self.card_rect(i);
+        let s = self.s();
+        Rect { x: c.right() - 46.0 * s, y: c.y + (c.h - 40.0 * s) / 2.0, w: 40.0 * s, h: 40.0 * s }
+    }
+    fn new_tab_btn_rect(&self) -> Rect {
+        let s = self.s();
+        Rect { x: self.w as f32 - 12.0 * s - 110.0 * s, y: self.content_top() + 10.0 * s, w: 110.0 * s, h: 44.0 * s }
     }
     fn find_h(&self) -> f32 {
         if self.find.is_some() { 36.0 * self.s() } else { 0.0 }
@@ -222,27 +267,38 @@ impl App {
     }
     fn addr_rect(&self) -> Rect {
         let s = self.s();
+        if self.mobile() {
+            let x = 10.0 * s;
+            let right = self.w as f32 - 8.0 * s - 38.0 * s - 42.0 * s - 6.0 * s;
+            return Rect { x, y: (self.bar_h() - 44.0 * s) / 2.0, w: (right - x).max(40.0), h: 44.0 * s };
+        }
         let x = 8.0 * s + 3.0 * 38.0 * s + 4.0 * s;
         let right = self.w as f32 - 8.0 * s - 76.0 * s;
         Rect { x, y: self.tab_h() + 6.0 * s, w: (right - x).max(40.0), h: 32.0 * s }
     }
     fn star_rect(&self) -> Rect {
         let s = self.s();
+        if self.mobile() {
+            return Rect { x: -100.0, y: -100.0, w: 0.0, h: 0.0 };
+        }
         Rect { x: self.w as f32 - 8.0 * s - 72.0 * s, y: self.tab_h() + 5.0 * s, w: 34.0 * s, h: 34.0 * s }
     }
     fn menu_btn_rect(&self) -> Rect {
         let s = self.s();
+        if self.mobile() {
+            return Rect { x: self.w as f32 - 8.0 * s - 38.0 * s, y: (self.bar_h() - 40.0 * s) / 2.0, w: 38.0 * s, h: 40.0 * s };
+        }
         Rect { x: self.w as f32 - 8.0 * s - 34.0 * s, y: self.tab_h() + 5.0 * s, w: 34.0 * s, h: 34.0 * s }
     }
     fn menu_rect(&self) -> Rect {
         let s = self.s();
-        let w = 240.0 * s;
-        Rect { x: (self.w as f32 - w - 8.0 * s).max(0.0), y: self.tab_h() + self.bar_h() - 2.0 * s, w, h: MENU_ITEMS.len() as f32 * 34.0 * s + 12.0 * s }
+        let w = if self.mobile() { (260.0 * s).min(self.w as f32 - 16.0 * s) } else { 240.0 * s };
+        Rect { x: (self.w as f32 - w - 8.0 * s).max(0.0), y: self.tab_h() + self.bar_h() - 2.0 * s, w, h: self.menu_list().len() as f32 * self.item_h() + 12.0 * s }
     }
     fn menu_item_rect(&self, i: usize) -> Rect {
         let m = self.menu_rect();
         let s = self.s();
-        Rect { x: m.x, y: m.y + 6.0 * s + i as f32 * 34.0 * s, w: m.w, h: 34.0 * s }
+        Rect { x: m.x, y: m.y + 6.0 * s + i as f32 * self.item_h(), w: m.w, h: self.item_h() }
     }
     fn sugg_rect(&self, i: usize) -> Rect {
         let a = self.addr_rect();
@@ -263,6 +319,27 @@ impl App {
     fn internal_html(&self, url: &str) -> Option<String> {
         let b = &self.browser;
         match url {
+            "about:newtab" | "about:home" | "about:welcome" => {
+                let mut tiles = String::new();
+                let mut seen: Vec<String> = vec![];
+                let mut add = |url: &str, title: &str, tiles: &mut String| {
+                    if seen.len() >= 8 || seen.iter().any(|u| u == url) || url.starts_with("about:") {
+                        return;
+                    }
+                    seen.push(url.to_string());
+                    let name = if title.is_empty() { browser::host_of(url) } else { title.to_string() };
+                    let letter = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
+                    tiles.push_str(&format!("<a class=tile href=\"{u}\"><div class=ic>{l}</div><div class=nm>{n}</div></a>", u = esc(url), l = esc(&letter), n = esc(&name.chars().take(14).collect::<String>())));
+                };
+                for bm in &b.bookmarks {
+                    add(&bm.url, &bm.title, &mut tiles);
+                }
+                for e in b.search_history("", 40) {
+                    add(&e.url, &e.title, &mut tiles);
+                }
+                let shortcuts = if tiles.is_empty() { "<p class=hint>Sites you visit and bookmark show up here.</p>".to_string() } else { format!("<div class=grid>{}</div>", tiles) };
+                Some(format!("<!doctype html><html><head><title>New tab</title><style>body{{font-family:sans-serif;margin:0;background:#1c1b22;color:#fbfbfe}}main{{max-width:520px;margin:0 auto;padding:48px 16px 24px;text-align:center}}.logo{{font-size:54px;font-weight:bold;color:#87a5ff;margin:36px 0 4px}}.tag{{color:#a6a6b6;margin:0 0 36px}}.grid{{display:flex;flex-wrap:wrap;justify-content:center}}.tile{{display:block;width:25%;box-sizing:border-box;padding:8px 2px;text-decoration:none;color:#fbfbfe}}.ic{{width:56px;height:56px;line-height:56px;margin:0 auto 8px;border-radius:28px;background:#2b2a33;font-size:24px;font-weight:bold;color:#87a5ff}}.nm{{font-size:12px;color:#a6a6b6}}.hint{{color:#a6a6b6}}h2{{font-size:14px;color:#a6a6b6;text-align:left;margin:0 0 10px}}</style></head><body><main><div class=logo>Mimi</div><p class=tag>Search or enter an address above</p><h2>Shortcuts</h2>{}</main></body></html>", shortcuts))
+            }
             "about:bookmarks" => {
                 let mut body = String::new();
                 if b.bookmarks.is_empty() {
@@ -372,6 +449,7 @@ impl App {
     }
 
     fn after_tab_change(&mut self) {
+        self.tabs_open = false;
         self.find = None;
         let id = self.browser.tab().id;
         self.touch(id);
@@ -498,7 +576,13 @@ impl App {
                 true
             }
             Input::Wheel { dy } => {
-                self.scroll_by(dy);
+                if self.tabs_open {
+                    let total = self.browser.tabs.len() as f32 * 78.0 * self.s() + 80.0 * self.s();
+                    let max = (total - self.viewport_h()).max(0.0);
+                    self.tabs_scroll = (self.tabs_scroll + dy).clamp(0.0, max);
+                } else {
+                    self.scroll_by(dy);
+                }
                 true
             }
             Input::Click { x, y, mods, middle } => self.click(x, y, mods, middle),
@@ -532,7 +616,7 @@ impl App {
         // Menu popup
         if self.menu_open {
             self.menu_open = false;
-            for i in 0..MENU_ITEMS.len() {
+            for i in 0..self.menu_list().len() {
                 if Self::inside(self.menu_item_rect(i), x, y) {
                     self.menu_action(i);
                     return true;
@@ -540,6 +624,35 @@ impl App {
             }
             if !Self::inside(self.menu_btn_rect(), x, y) {
                 return true;
+            }
+            return true;
+        }
+        // Tab switcher (phone layout)
+        if self.mobile() && Self::inside(self.tabs_btn_rect(), x, y) {
+            self.tabs_open = !self.tabs_open;
+            self.tabs_scroll = 0.0;
+            self.focus = Focus::Page;
+            self.sugg.clear();
+            return true;
+        }
+        if self.tabs_open && y >= self.content_top() {
+            if Self::inside(self.new_tab_btn_rect(), x, y) {
+                self.browser.new_tab(None);
+                self.after_tab_change();
+                return true;
+            }
+            for i in 0..self.browser.tabs.len() {
+                if Self::inside(self.card_close_rect(i), x, y) {
+                    self.browser.close_tab(i);
+                    self.after_tab_change();
+                    self.tabs_open = true;
+                    return true;
+                }
+                if Self::inside(self.card_rect(i), x, y) {
+                    self.browser.activate(i);
+                    self.after_tab_change();
+                    return true;
+                }
             }
             return true;
         }
@@ -575,19 +688,21 @@ impl App {
         }
         // Toolbar
         if y < self.tab_h() + self.bar_h() {
-            if Self::inside(self.btn(0), x, y) && self.browser.back() {
+            let desktop = !self.mobile();
+            if desktop && Self::inside(self.btn(0), x, y) && self.browser.back() {
                 self.after_tab_change_reload();
-            } else if Self::inside(self.btn(1), x, y) && self.browser.forward() {
+            } else if desktop && Self::inside(self.btn(1), x, y) && self.browser.forward() {
                 self.after_tab_change_reload();
-            } else if Self::inside(self.btn(2), x, y) {
+            } else if desktop && Self::inside(self.btn(2), x, y) {
                 self.load_active();
             } else if Self::inside(self.addr_rect(), x, y) {
                 if self.focus != Focus::Address {
                     self.addr_sel = true;
                 }
+                self.tabs_open = false;
                 self.focus = Focus::Address;
                 self.update_suggestions();
-            } else if Self::inside(self.star_rect(), x, y) {
+            } else if desktop && Self::inside(self.star_rect(), x, y) {
                 let (u, t) = (self.browser.tab().url().to_string(), self.browser.tab().title.clone());
                 self.browser.toggle_bookmark(&u, &t);
                 self.save();
@@ -632,6 +747,31 @@ impl App {
     }
 
     fn menu_action(&mut self, i: usize) {
+        let mut i = i;
+        if self.mobile() {
+            if i < 4 {
+                match i {
+                    0 => {
+                        if self.browser.back() {
+                            self.after_tab_change_reload();
+                        }
+                    }
+                    1 => {
+                        if self.browser.forward() {
+                            self.after_tab_change_reload();
+                        }
+                    }
+                    2 => self.load_active(),
+                    _ => {
+                        let (u, t) = (self.browser.tab().url().to_string(), self.browser.tab().title.clone());
+                        self.browser.toggle_bookmark(&u, &t);
+                        self.save();
+                    }
+                }
+                return;
+            }
+            i -= 4;
+        }
         match i {
             0 => {
                 self.browser.new_tab(None);
@@ -706,6 +846,20 @@ impl App {
     }
 
     fn key(&mut self, key: Key, mods: Mods) -> bool {
+        if key == Key::Back {
+            if self.menu_open {
+                self.menu_open = false;
+            } else if self.tabs_open {
+                self.tabs_open = false;
+            } else if self.focus != Focus::Page {
+                self.focus = Focus::Page;
+                self.sugg.clear();
+                self.find = None;
+            } else if self.browser.back() {
+                self.after_tab_change_reload();
+            }
+            return true;
+        }
         if self.menu_open {
             if key == Key::Escape {
                 self.menu_open = false;
@@ -912,6 +1066,10 @@ impl App {
                     }
                 }
             }
+            "search" => {
+                c.arc(cx - 1.5 * s, cy - 1.5 * s, 5.5 * s, 0.0, 6.3, t, color);
+                c.line(cx + 2.5 * s, cy + 2.5 * s, cx + 7.0 * s, cy + 7.0 * s, t, color);
+            }
             "menu" => {
                 for k in [-6.0, 0.0, 6.0] {
                     c.disc(cx, cy + k * s, 1.9 * s, color);
@@ -940,7 +1098,8 @@ impl App {
         let tab = self.browser.tab();
         let vh = self.viewport_h();
         if let Some(p) = self.pages.get(&tab.id) {
-            c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: vh }, WHITE, None, 1.0);
+            let pbg = p.rendered.canvas.data.get(0..3).map(|d| Color { r: d[0], g: d[1], b: d[2], a: 255 }).unwrap_or(WHITE);
+            c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: vh }, pbg, None, 1.0);
             c.blit_rows(&p.rendered.canvas, tab.scroll as i32, 0, top as i32, vh as i32);
             // find highlights
             if let Some(f) = &self.find {
@@ -955,22 +1114,24 @@ impl App {
             if total > vh + 1.0 {
                 let th = (vh * vh / total).max(28.0 * s);
                 let ty = top + (vh - th) * (tab.scroll / (total - vh));
-                c.fill_rrect(Rect { x: self.w as f32 - 8.0 * s, y: ty, w: 5.0 * s, h: th }, 2.5 * s, Color { r: 0, g: 0, b: 0, a: 90 }, None, 1.0);
+                c.fill_rrect(Rect { x: self.w as f32 - 8.0 * s, y: ty, w: 5.0 * s, h: th }, 2.5 * s, Color { r: 128, g: 128, b: 128, a: 130 }, None, 1.0);
             }
         } else {
-            c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: vh }, WHITE, None, 1.0);
+            c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: vh }, BG, None, 1.0);
             let msg = "Loading…";
             let px = 16.0 * s;
             let wd = Canvas::text_width(&self.fonts, msg, px, false);
             self.label(&mut c, msg, (self.w as f32 - wd) / 2.0, top + vh / 2.0, px, MUTED, false, None);
         }
 
-        // tab strip
+        // tab strip (desktop layout only)
+        let mobile = self.mobile();
         c.fill_rect(Rect { x: 0.0, y: 0.0, w: self.w as f32, h: self.tab_h() }, BG, None, 1.0);
-        for (i, r) in self.tab_rects().iter().enumerate() {
+        let strip: Vec<Rect> = if mobile { vec![] } else { self.tab_rects() };
+        for (i, r) in strip.iter().enumerate() {
             let t = &self.browser.tabs[i];
             let active = i == self.browser.active;
-            c.fill_rrect(Rect { x: r.x, y: r.y, w: r.w, h: r.h + 8.0 * s }, 8.0 * s, if active { TOOLBAR } else { Color { r: 232, g: 235, b: 241, a: 255 } }, None, 1.0);
+            c.fill_rrect(Rect { x: r.x, y: r.y, w: r.w, h: r.h + 8.0 * s }, 8.0 * s, if active { TOOLBAR } else { Color { r: 32, g: 31, b: 38, a: 255 } }, None, 1.0);
             let mut title = t.display_title();
             if t.loading {
                 title = format!("… {}", title);
@@ -979,28 +1140,48 @@ impl App {
             self.label(&mut c, &title, r.x + 10.0 * s, r.y + r.h / 2.0, 13.0 * s, if active { TEXT } else { MUTED }, false, Some(r.w - 40.0 * s));
             self.icon(&mut c, cr, "close", MUTED);
         }
-        self.icon(&mut c, self.newtab_rect(), "plus", TEXT);
+        if !mobile {
+            self.icon(&mut c, self.newtab_rect(), "plus", TEXT);
+        }
 
         // toolbar
         c.fill_rect(Rect { x: 0.0, y: self.tab_h(), w: self.w as f32, h: self.bar_h() }, TOOLBAR, None, 1.0);
         c.fill_rect(Rect { x: 0.0, y: self.tab_h() + self.bar_h() - 1.0, w: self.w as f32, h: 1.0 }, BORDER, None, 1.0);
-        self.icon(&mut c, self.btn(0), "back", if tab.can_back() { TEXT } else { BORDER });
-        self.icon(&mut c, self.btn(1), "forward", if tab.can_forward() { TEXT } else { BORDER });
-        self.icon(&mut c, self.btn(2), "reload", TEXT);
+        if !mobile {
+            self.icon(&mut c, self.btn(0), "back", if tab.can_back() { TEXT } else { BORDER });
+            self.icon(&mut c, self.btn(1), "forward", if tab.can_forward() { TEXT } else { BORDER });
+            self.icon(&mut c, self.btn(2), "reload", TEXT);
+        }
         let a = self.addr_rect();
-        c.fill_rrect(a, a.h / 2.0, if self.focus == Focus::Address { WHITE } else { FIELD }, None, 1.0);
+        c.fill_rrect(a, a.h / 2.0, if self.focus == Focus::Address { FIELD_HI } else { FIELD }, None, 1.0);
+        let tx = if mobile { a.x + 50.0 * s } else { a.x + 14.0 * s };
+        if mobile {
+            let chip = Rect { x: a.x + 5.0 * s, y: a.y + 5.0 * s, w: a.h - 10.0 * s, h: a.h - 10.0 * s };
+            c.fill_rrect(chip, chip.h / 2.0, BG, None, 1.0);
+            self.icon(&mut c, chip, "search", TEXT);
+        }
         if self.focus == Focus::Address {
             c.stroke_rrect(a, a.h / 2.0, [2.0 * s; 4], ACCENT, None, 1.0);
         }
         if self.focus == Focus::Address && self.addr_sel && !self.addr.is_empty() {
-            let wd = Canvas::text_width(&self.fonts, &self.addr, 14.0 * s, false).min(a.w - 28.0 * s);
-            c.fill_rect(Rect { x: a.x + 14.0 * s, y: a.y + 6.0 * s, w: wd, h: a.h - 12.0 * s }, Color { r: 180, g: 205, b: 255, a: 255 }, None, 1.0);
+            let wd = Canvas::text_width(&self.fonts, &self.addr, 14.0 * s, false).min(a.w - (tx - a.x) - 14.0 * s);
+            c.fill_rect(Rect { x: tx, y: a.y + 6.0 * s, w: wd, h: a.h - 12.0 * s }, SEL, None, 1.0);
         }
         let shown = if self.focus == Focus::Address { if self.addr_sel { self.addr.clone() } else { format!("{}|", self.addr) } } else if self.addr.is_empty() { "Search or enter address".to_string() } else { self.addr.clone() };
         let muted = self.focus != Focus::Address && self.addr.is_empty();
-        self.label(&mut c, &shown, a.x + 14.0 * s, a.y + a.h / 2.0, 14.0 * s, if muted { MUTED } else { TEXT }, false, Some(a.w - 28.0 * s));
+        self.label(&mut c, &shown, tx, a.y + a.h / 2.0, if mobile { 16.0 * s } else { 14.0 * s }, if muted { MUTED } else { TEXT }, false, Some(a.w - (tx - a.x) - 14.0 * s));
         let starred = self.browser.is_bookmarked(tab.url());
-        self.icon(&mut c, self.star_rect(), if starred { "star_on" } else { "star" }, if starred { ACCENT } else { TEXT });
+        if !mobile {
+            self.icon(&mut c, self.star_rect(), if starred { "star_on" } else { "star" }, if starred { ACCENT } else { TEXT });
+        } else {
+            // tab counter: rounded square with the number of tabs
+            let tb = self.tabs_btn_rect();
+            let sq = Rect { x: tb.x + (tb.w - 26.0 * s) / 2.0, y: tb.y + (tb.h - 26.0 * s) / 2.0, w: 26.0 * s, h: 26.0 * s };
+            c.stroke_rrect(sq, 7.0 * s, [2.0 * s; 4], if self.tabs_open { ACCENT } else { TEXT }, None, 1.0);
+            let n = self.browser.tabs.len().to_string();
+            let wd = Canvas::text_width(&self.fonts, &n, 13.0 * s, true);
+            self.label(&mut c, &n, sq.x + (sq.w - wd) / 2.0, sq.y + sq.h / 2.0, 13.0 * s, if self.tabs_open { ACCENT } else { TEXT }, true, None);
+        }
         self.icon(&mut c, self.menu_btn_rect(), "menu", TEXT);
 
         // find bar
@@ -1008,7 +1189,7 @@ impl App {
             let y = self.tab_h() + self.bar_h();
             c.fill_rect(Rect { x: 0.0, y, w: self.w as f32, h: self.find_h() }, TOOLBAR, None, 1.0);
             let fr = Rect { x: 10.0 * s, y: y + 4.0 * s, w: 260.0 * s, h: 28.0 * s };
-            c.fill_rrect(fr, 6.0 * s, WHITE, None, 1.0);
+            c.fill_rrect(fr, 6.0 * s, FIELD, None, 1.0);
             c.stroke_rrect(fr, 6.0 * s, [1.0; 4], if self.focus == Focus::Find { ACCENT } else { BORDER }, None, 1.0);
             self.label(&mut c, &format!("{}|", f.query), fr.x + 8.0 * s, fr.y + fr.h / 2.0, 14.0 * s, TEXT, false, Some(fr.w - 16.0 * s));
             let info = if f.query.is_empty() { String::new() } else if f.matches.is_empty() { "No matches".to_string() } else { format!("{} of {}", f.cur + 1, f.matches.len()) };
@@ -1019,11 +1200,11 @@ impl App {
         if self.focus == Focus::Address && !self.sugg.is_empty() {
             let first = self.sugg_rect(0);
             c.fill_rrect(Rect { x: first.x - 1.0, y: first.y - 3.0 * s, w: first.w + 2.0, h: self.sugg.len() as f32 * 34.0 * s + 6.0 * s }, 8.0 * s, BORDER, None, 1.0);
-            c.fill_rrect(Rect { x: first.x, y: first.y - 2.0 * s, w: first.w, h: self.sugg.len() as f32 * 34.0 * s + 4.0 * s }, 8.0 * s, WHITE, None, 1.0);
+            c.fill_rrect(Rect { x: first.x, y: first.y - 2.0 * s, w: first.w, h: self.sugg.len() as f32 * 34.0 * s + 4.0 * s }, 8.0 * s, SURFACE, None, 1.0);
             for (i, (label, _)) in self.sugg.iter().enumerate() {
                 let r = self.sugg_rect(i);
                 if self.sugg_sel == Some(i) {
-                    c.fill_rect(r, Color { r: 228, g: 236, b: 255, a: 255 }, None, 1.0);
+                    c.fill_rect(r, SEL, None, 1.0);
                 }
                 self.label(&mut c, label, r.x + 14.0 * s, r.y + r.h / 2.0, 14.0 * s, TEXT, i == 0 && label.contains('='), Some(r.w - 28.0 * s));
             }
@@ -1033,11 +1214,49 @@ impl App {
         if self.menu_open {
             let m = self.menu_rect();
             c.fill_rrect(Rect { x: m.x - 1.0, y: m.y - 1.0, w: m.w + 2.0, h: m.h + 2.0 }, 8.0 * s, BORDER, None, 1.0);
-            c.fill_rrect(m, 8.0 * s, WHITE, None, 1.0);
-            for (i, name) in MENU_ITEMS.iter().enumerate() {
+            c.fill_rrect(m, 8.0 * s, SURFACE, None, 1.0);
+            let off = if mobile { 4 } else { 0 };
+            for (i, name) in self.menu_list().iter().enumerate() {
                 let r = self.menu_item_rect(i);
-                let label = if i == 6 { format!("Reader mode: {}", if tab.reader { "on" } else { "off" }) } else { name.to_string() };
-                self.label(&mut c, &label, r.x + 16.0 * s, r.y + r.h / 2.0, 14.0 * s, TEXT, false, None);
+                let label = if i == 6 + off {
+                    format!("Reader mode: {}", if tab.reader { "on" } else { "off" })
+                } else if mobile && i == 3 {
+                    if starred { "Remove bookmark".to_string() } else { name.to_string() }
+                } else {
+                    name.to_string()
+                };
+                let dim = mobile && ((i == 0 && !tab.can_back()) || (i == 1 && !tab.can_forward()));
+                self.label(&mut c, &label, r.x + 16.0 * s, r.y + r.h / 2.0, if mobile { 16.0 * s } else { 14.0 * s }, if dim { BORDER } else { TEXT }, false, None);
+            }
+        }
+
+        // tab switcher (phone layout)
+        if self.tabs_open {
+            let top = self.content_top();
+            c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: self.h as f32 - top }, BG, None, 1.0);
+            let clip = Rect { x: 0.0, y: top + 64.0 * s, w: self.w as f32, h: self.h as f32 - top - 64.0 * s };
+            let n = self.browser.tabs.len();
+            self.label(&mut c, &format!("{} tab{}", n, if n == 1 { "" } else { "s" }), 16.0 * s, top + 32.0 * s, 20.0 * s, TEXT, true, None);
+            let nb = self.new_tab_btn_rect();
+            c.fill_rrect(nb, nb.h / 2.0, ACCENT, None, 1.0);
+            self.icon(&mut c, Rect { x: nb.x, y: nb.y, w: 40.0 * s, h: nb.h }, "plus", BG);
+            self.label(&mut c, "New", nb.x + 40.0 * s, nb.y + nb.h / 2.0, 15.0 * s, BG, true, None);
+            for (i, t) in self.browser.tabs.iter().enumerate() {
+                let r = self.card_rect(i);
+                if r.bottom() < clip.y || r.y > self.h as f32 {
+                    continue;
+                }
+                let active = i == self.browser.active;
+                c.fill_rrect(r, 14.0 * s, if active { ACCENT } else { BORDER }, Some(clip), 1.0);
+                c.fill_rrect(Rect { x: r.x + 2.0 * s, y: r.y + 2.0 * s, w: r.w - 4.0 * s, h: r.h - 4.0 * s }, 12.0 * s, SURFACE, Some(clip), 1.0);
+                let mut title = t.display_title();
+                if t.loading {
+                    title = format!("… {}", title);
+                }
+                let url = if t.url() == browser::START_PAGE { "New tab".to_string() } else { t.url().to_string() };
+                self.label(&mut c, &title, r.x + 18.0 * s, r.y + 24.0 * s, 16.0 * s, TEXT, true, Some(r.w - 80.0 * s));
+                self.label(&mut c, &url, r.x + 18.0 * s, r.y + 48.0 * s, 12.0 * s, MUTED, false, Some(r.w - 80.0 * s));
+                self.icon(&mut c, self.card_close_rect(i), "close", MUTED);
             }
         }
         c
@@ -1130,5 +1349,34 @@ mod tests {
         }
         assert_eq!(app.sugg[0].0, "12*(3+4) = 84");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phone_layout_tab_switcher_and_back_key() {
+        let (mut app, dir) = temp_app("phone");
+        app.handle(Input::Resize { w: 900, h: 1950, scale: 2.5 });
+        assert!(app.mobile());
+        assert_eq!(app.tab_h(), 0.0);
+        app.handle(Input::Click { x: 900.0 - 78.0 * 2.5, y: 30.0 * 2.5, mods: Mods::default(), middle: false });
+        assert!(app.tabs_open);
+        // "New" in the switcher opens a second tab and closes the switcher
+        let nb = app.new_tab_btn_rect();
+        app.handle(Input::Click { x: nb.x + 5.0, y: nb.y + 5.0, mods: Mods::default(), middle: false });
+        assert!(!app.tabs_open);
+        assert_eq!(app.browser.tabs.len(), 2);
+        // Back closes the menu first
+        app.handle(Input::Click { x: 900.0 - 30.0 * 2.5, y: 30.0 * 2.5, mods: Mods::default(), middle: false });
+        assert!(app.menu_open);
+        app.handle(Input::Key { key: Key::Back, mods: Mods::default() });
+        assert!(!app.menu_open);
+        // tapping the address wants the on-screen keyboard
+        let a = app.addr_rect();
+        app.handle(Input::Click { x: a.x + 100.0, y: a.y + 10.0, mods: Mods::default(), middle: false });
+        assert!(app.wants_text());
+        app.handle(Input::Key { key: Key::Back, mods: Mods::default() });
+        assert!(!app.wants_text());
+        let c = app.render();
+        assert_eq!((c.w, c.h), (900, 1950));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

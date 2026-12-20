@@ -4,7 +4,7 @@ use crate::features::{self, Status};
 use crate::font::FontSystem;
 use crate::omnibox::PROVIDERS;
 
-const CSS: &str = "body{font-family:sans-serif;margin:0;background:#f7f7f9;color:#1c1c28}main{max-width:860px;margin:0 auto;padding:28px 24px}h1{font-size:28px;margin:0 0 6px}h2{font-size:18px;margin-top:28px}.sub{color:#667;margin:0 0 18px}table{width:100%}th{text-align:left;background:#eceef3}td,th{padding:6px 10px;border-bottom:1px solid #e3e5ec}.pill{display:inline-block;padding:1px 9px;border-radius:10px;font-size:12px;color:#fff}.done{background:#1f9d57}.partial{background:#d98a00}.planned{background:#8a8fa3}pre{background:#fff;border:1px solid #ddd;padding:12px;white-space:pre-wrap;font-size:12px}code{background:#eceef3;padding:1px 5px;border-radius:3px}.box{background:#fff;border:1px solid #e0e2ea;border-radius:8px;padding:14px 18px;margin:12px 0}";
+const CSS: &str = "body{font-family:sans-serif;margin:0;background:#1c1b22;color:#fbfbfe}main{max-width:860px;margin:0 auto;padding:28px 24px}h1{font-size:28px;margin:0 0 6px}h2{font-size:18px;margin-top:28px}.sub{color:#a6a6b6;margin:0 0 18px}a{color:#8fb0ff}table{width:100%}th{text-align:left;background:#2b2a33}td,th{padding:6px 10px;border-bottom:1px solid #3e3d49}.pill{display:inline-block;padding:1px 9px;border-radius:10px;font-size:12px;color:#fff}.done{background:#1f9d57}.partial{background:#d98a00}.planned{background:#6b6f85}pre{background:#23222a;border:1px solid #3e3d49;padding:12px;white-space:pre-wrap;font-size:12px}code{background:#3e3d49;padding:1px 5px;border-radius:3px}.box{background:#23222a;border:1px solid #3e3d49;border-radius:8px;padding:14px 18px;margin:12px 0}";
 
 pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")

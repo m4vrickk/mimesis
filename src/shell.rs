@@ -24,16 +24,15 @@ pub struct Options {
 }
 
 pub fn run(event_loop: EventLoop<()>, opts: Options) {
-    let window = Rc::new(WindowBuilder::new().with_title("Mimi").with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0)).build(&event_loop).expect("window"));
-    let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
-    let mut surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
-    window.set_ime_allowed(true);
-
-    let size = window.inner_size();
-    let mut app = App::new(opts.data_dir.clone(), &opts.profile, size.width.max(1), size.height.max(1), window.scale_factor() as f32);
-    if let Some(t) = &opts.initial {
-        app.go(t);
-    }
+    // The window, surface and app are created on `Resumed`: Android has no native window
+    // before that event (creating one earlier panics), and it can be destroyed/recreated
+    // on Suspended/Resumed.
+    type Win = Rc<winit::window::Window>;
+    let mut window_o: Option<Win> = None;
+    let mut surface_o: Option<softbuffer::Surface<Win, Win>> = None;
+    let mut app_o: Option<App> = None;
+    let mut started_target = opts.initial.clone();
+    let mut ime_on = false;
 
     let mut cursor = (0.0f32, 0.0f32);
     let mut mods = ModifiersState::empty();
@@ -41,14 +40,62 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
     let mut touch: Option<((f32, f32), f32)> = None;
 
     let _ = event_loop.run(move |event, elwt| {
-        elwt.set_control_flow(if app.busy() { ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(30)) } else { ControlFlow::Wait });
+        let busy = app_o.as_ref().map(|a| a.busy()).unwrap_or(false);
+        elwt.set_control_flow(if busy { ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(30)) } else { ControlFlow::Wait });
         match event {
+            Event::Resumed => {
+                let window = match &window_o {
+                    Some(w) => w.clone(),
+                    None => {
+                        let w = Rc::new(
+                            WindowBuilder::new()
+                                .with_title("Mimi")
+                                .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
+                                .build(elwt)
+                                .expect("window"),
+                        );
+                        window_o = Some(w.clone());
+                        w
+                    }
+                };
+                // (Re)create the surface: on Android the native window is new after each resume.
+                if let Ok(ctx) = softbuffer::Context::new(window.clone()) {
+                    surface_o = softbuffer::Surface::new(&ctx, window.clone()).ok();
+                }
+                let size = window.inner_size();
+                match app_o.as_mut() {
+                    Some(app) => {
+                        app.handle(Input::Resize { w: size.width.max(1), h: size.height.max(1), scale: window.scale_factor() as f32 });
+                    }
+                    None => {
+                        let mut app = App::new(opts.data_dir.clone(), &opts.profile, size.width.max(1), size.height.max(1), window.scale_factor() as f32);
+                        if let Some(t) = started_target.take() {
+                            app.go(&t);
+                        }
+                        app_o = Some(app);
+                    }
+                }
+                window.request_redraw();
+            }
+            Event::Suspended => {
+                surface_o = None;
+            }
             Event::AboutToWait => {
-                if app.pump() {
-                    window.request_redraw();
+                if let (Some(app), Some(window)) = (app_o.as_mut(), window_o.as_ref()) {
+                    if app.pump() {
+                        window.request_redraw();
+                    }
+                    // show/hide the on-screen keyboard with the focused text field
+                    let want = app.wants_text();
+                    if want != ime_on {
+                        window.set_ime_allowed(want);
+                        ime_on = want;
+                    }
                 }
             }
-            Event::WindowEvent { event, .. } => match event {
+            Event::WindowEvent { event, .. } => {
+              let (Some(window), Some(app)) = (window_o.clone(), app_o.as_mut()) else { return };
+              match event {
                 WindowEvent::CloseRequested => {
                     app.save();
                     elwt.exit();
@@ -121,6 +168,7 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
                         WKey::Named(NamedKey::Home) => Some(Key::Home),
                         WKey::Named(NamedKey::End) => Some(Key::End),
                         WKey::Named(NamedKey::F5) => Some(Key::F5),
+                        WKey::Named(NamedKey::GoBack) | WKey::Named(NamedKey::BrowserBack) => Some(Key::Back),
                         _ => None,
                     };
                     if let Some(key) = named {
@@ -147,6 +195,7 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
                 WindowEvent::RedrawRequested => {
                     let size = window.inner_size();
                     let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+                    let Some(surface) = surface_o.as_mut() else { return };
                     if surface.resize(w, h).is_err() {
                         return;
                     }
@@ -162,7 +211,8 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
                     }
                 }
                 _ => {}
-            },
+              }
+            }
             _ => {}
         }
     });

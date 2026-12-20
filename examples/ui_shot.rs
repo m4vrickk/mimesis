@@ -31,8 +31,16 @@ fn main() {
 
     // Phone: 360x780 dp at 2.5x
     let mut ph = App::new(Some(dir.join("phone")), "phone", 900, 1950, 2.5);
+    ph.wait_idle(30000);
+    ph.render().save_png(&format!("{}/phone_newtab.png", out)).unwrap();
     ph.go(&std::fs::canonicalize("examples/hello.html").unwrap().to_string_lossy());
     ph.wait_idle(30000);
     ph.render().save_png(&format!("{}/phone.png", out)).unwrap();
+    // open the menu (tap the three dots) and the tab switcher
+    ph.handle(Input::Click { x: 900.0 - 30.0 * 2.5, y: 30.0 * 2.5, mods: Mods::default(), middle: false });
+    ph.render().save_png(&format!("{}/phone_menu.png", out)).unwrap();
+    ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
+    ph.handle(Input::Click { x: 900.0 - 78.0 * 2.5, y: 30.0 * 2.5, mods: Mods::default(), middle: false });
+    ph.render().save_png(&format!("{}/phone_tabs.png", out)).unwrap();
     println!("ok");
 }
