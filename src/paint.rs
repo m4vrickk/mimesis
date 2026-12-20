@@ -348,13 +348,21 @@ impl<'a> Builder<'a> {
         let radius = Self::radius_of(b);
 
         if visible && b.node.is_some() {
-            if s.background_color.a > 0 && b.border_rect.w > 0.0 && b.border_rect.h > 0.0 {
+            if s.background_color.a > 0 && s.mask_image.is_none() && b.border_rect.w > 0.0 && b.border_rect.h > 0.0 {
                 self.push(z, clip, opacity, Kind::Rect { rect: b.border_rect, color: s.background_color, radius });
             }
             if let Some(img) = &b.bg_image {
                 let pr = b.padding_rect();
                 let c = Some(intersect(clip, pr));
-                self.push(z, c, opacity, Kind::Tiled { rect: pr, img: img.clone() });
+                if s.mask_image.is_some() && img.w > 0 && img.h > 0 {
+                    // mask-size: contain, centred, no repeat
+                    let k = (pr.w / img.w as f32).min(pr.h / img.h as f32);
+                    let (w, h) = (img.w as f32 * k, img.h as f32 * k);
+                    let r = Rect { x: pr.x + (pr.w - w) / 2.0, y: pr.y + (pr.h - h) / 2.0, w, h };
+                    self.push(z, c, opacity, Kind::Image { rect: r, img: img.clone() });
+                } else {
+                    self.push(z, c, opacity, Kind::Tiled { rect: pr, img: img.clone() });
+                }
             }
             if b.border.iter().any(|&w| w > 0.0) {
                 self.push(z, clip, opacity, Kind::Border { rect: b.border_rect, widths: b.border, colors: s.border_color, radius });

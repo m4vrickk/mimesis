@@ -132,6 +132,8 @@ pub struct ComputedStyle {
     pub color: Color,
     pub background_color: Color,
     pub background_image: Option<String>,
+    /// `mask-image: url(..)`; painted as a tinted, centred, contained image (see paint.rs)
+    pub mask_image: Option<String>,
 
     pub font_size: f32,
     pub font_weight: u16,
@@ -191,6 +193,7 @@ impl Default for ComputedStyle {
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
             background_image: None,
+            mask_image: None,
             font_size: 16.0,
             font_weight: 400,
             italic: false,
@@ -541,6 +544,7 @@ fn apply_property(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str,
             "position" => style.position = d.position,
             "background-color" => style.background_color = d.background_color,
             "background-image" => style.background_image = None,
+            "mask-image" | "-webkit-mask-image" => style.mask_image = None,
             "width" => style.width = Length::Auto,
             "height" => style.height = Length::Auto,
             "opacity" => style.opacity = 1.0,
@@ -607,6 +611,9 @@ fn apply_property(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str,
         }
         "background-image" => {
             style.background_image = if lv == "none" { None } else { css::extract_url(v) };
+        }
+        "mask-image" | "-webkit-mask-image" => {
+            style.mask_image = if lv == "none" { None } else { css::extract_url(v) };
         }
         "font-size" => {
             if let Some(px) = parse_font_size(&lv, parent.font_size, lc) {

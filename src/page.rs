@@ -157,7 +157,52 @@ fn collect_hits(dom: &Dom, base: &Url, b: &layout::LayoutBox, links: &mut Vec<Li
     }
 }
 
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    let t = String::from_utf8_lossy(head);
+    let t = t.trim_start_matches('\u{feff}').trim_start();
+    t.starts_with("<svg") || ((t.starts_with("<?xml") || t.starts_with("<!--") || t.starts_with("<!DOCTYPE svg")) && t.contains("<svg"))
+}
+
+/// Rasterise an SVG at its intrinsic size (icons, logos). Text inside SVGs is not supported.
+fn decode_svg(bytes: &[u8]) -> Option<Rc<Image>> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
+    let size = tree.size();
+    let (w, h) = (size.width().ceil().max(1.0) as u32, size.height().ceil().max(1.0) as u32);
+    if w > 4096 || h > 4096 {
+        return None;
+    }
+    let mut pm = tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(&tree, tiny_skia::Transform::default(), &mut pm.as_mut());
+    let mut rgba = pm.take();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32; // tiny-skia is premultiplied; the canvas wants straight alpha
+        if a > 0 && a < 255 {
+            for c in px.iter_mut().take(3) {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    Some(Rc::new(Image { w, h, rgba }))
+}
+
+/// A CSS mask is an alpha stencil: keep the colour, take the alpha from the image.
+fn tint(img: &Image, c: crate::css::Color) -> Rc<Image> {
+    let mut rgba = img.rgba.clone();
+    for px in rgba.chunks_exact_mut(4) {
+        px[3] = ((px[3] as u32 * c.a as u32) / 255) as u8;
+        px[0] = c.r;
+        px[1] = c.g;
+        px[2] = c.b;
+    }
+    Rc::new(Image { w: img.w, h: img.h, rgba })
+}
+
 fn decode_image(bytes: &[u8]) -> Option<Rc<Image>> {
+    if looks_like_svg(bytes) {
+        return decode_svg(bytes);
+    }
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     Some(Rc::new(Image { w: img.width(), h: img.height(), rgba: img.into_raw() }))
 }
@@ -291,6 +336,13 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
                 if let Some(bg) = &s.background_image {
                     if let Some(i) = get(bg, &mut log) {
                         res.bg_images.insert(n, i);
+                    }
+                }
+                if let Some(m) = &s.mask_image {
+                    // icon fonts of modern sites: a coloured box with a mask cut-out
+                    let colour = if s.background_color.a > 0 { s.background_color } else { s.color };
+                    if let Some(i) = get(m, &mut log) {
+                        res.bg_images.insert(n, tint(&i, colour));
                     }
                 }
             }
