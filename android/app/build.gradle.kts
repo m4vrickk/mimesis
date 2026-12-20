@@ -25,6 +25,8 @@ android {
 }
 
 dependencies {
+    // androidx pulls kotlin-stdlib 1.8.22 and old jdk7/jdk8 split artifacts (1.6.21): align them all.
+    implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.8.22"))
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core:1.13.1")
     // GameActivity supplies the real InputConnection that lets Gboard work (swipe, autocorrect, voice).
