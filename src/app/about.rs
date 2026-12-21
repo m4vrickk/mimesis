@@ -115,7 +115,7 @@ pub fn page(name: &str, fonts: Option<&FontSystem>) -> Option<String> {
             ("HTTPS upgrade".into(), "http requests try https first and fall back".into()),
             ("Subresources".into(), "stylesheets, @import, scripts, images".into()),
             ("Inspector".into(), "run with <code>--net-log</code>".into()),
-            ("Not implemented".into(), "HTTP/2, HTTP/3, cookies, cache, fetch() and XHR from JavaScript".into()),
+            ("Not implemented".into(), "HTTP/2, HTTP/3, cache, CORS".into()),
         ])),
         "about:home" | "about:newtab" | "about:welcome" => {
             let (d, p, pl) = features::counts();

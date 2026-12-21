@@ -50,13 +50,13 @@ cargo test                                                 # test suite
 
 | Area | Supported | Missing or limited |
 |---|---|---|
-| Networking | HTTP(S), `file:`, `data:`, `view-source:`, `about:`, `fetch`, XHR | Cookies, caching, HTTP/2 |
+| Networking | HTTP(S), `file:`, `data:`, `view-source:`, `about:`, `fetch`, XHR | Caching, HTTP/2, CORS. Cookies go only with page visits and same-origin script requests |
 | HTML | Own tokenizer and tree builder | Not the full HTML5 algorithm |
 | CSS | Cascade, `var()`, `calc()`, `@media`, `@supports`, nesting, gradients, shadows | Transforms |
 | Layout | Block, inline, flexbox, positioning, basic floats | Grid is approximated; no real tables |
 | Text | HarfBuzz shaping (rustybuzz), fontdue rasterizer | Bidi, vertical text |
 | JavaScript | Boa engine, DOM events, forms; React 18 renders | No JIT, WebAssembly, workers, canvas or WebGL |
-| Storage | Bookmarks, history, sessions, profiles | Page `localStorage` is in memory only |
+| Storage | Bookmarks, history, sessions, profiles, cookies, `localStorage` | Stored unencrypted; `sessionStorage` is shared between tabs; no IndexedDB |
 
 Complex sites such as Google Earth or YouTube playback will not work.
 The per-feature list is in [FEATURES.md](FEATURES.md) (also at `about:compat`).
@@ -94,7 +94,7 @@ docs/           architecture notes and images
 
 ## Roadmap
 
-- [ ] Cookies and persistent `localStorage`
+- [ ] CORS, `SameSite` cookies and IndexedDB
 - [ ] Real grid and table layout, transforms, incremental layout
 - [ ] `<canvas>` 2D, then WebGL 1, WebAssembly and Web Workers
 - [ ] GPU compositing and a faster JavaScript engine

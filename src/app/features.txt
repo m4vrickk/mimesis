@@ -81,7 +81,7 @@ about:buildconfig|partial|Package version and target triple
 about:config-export|planned|
 about:config-import|planned|
 about:permissions|done|Per-site zoom, reader mode and permissions
-about:site-data|partial|Shares the about:permissions view; no cookies or storage exist yet
+about:site-data|partial|Per-site settings and a button that clears all cookies and storage
 about:storage|planned|
 about:storage-usage|planned|
 about:security|planned|

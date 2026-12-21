@@ -5,6 +5,7 @@ pub mod engine;
 pub mod js;
 pub mod net;
 pub mod platform;
+pub mod storage;
 
 // Flat paths (`mimesis::page`, `crate::dom`, ...) stay valid.
 pub use app::{about, browser, features, inspect, omnibox, reader, ui};

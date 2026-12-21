@@ -575,7 +575,7 @@ pub fn load_target(target: &str, fonts: &FontSystem, opts: RenderOptions, reader
                     return load_target(&u, fonts, opts, reader_mode);
                 }
                 let cleaned = omnibox::clean_url(&u);
-                match Url::parse(&cleaned).map_err(|e| e.to_string()).and_then(|url| net::fetch_text(&url).map(|t| (url, t))) {
+                match Url::parse(&cleaned).map_err(|e| e.to_string()).and_then(|url| net::fetch_document(&url)) {
                     Ok((url, text)) => (text, url.clone(), url.to_string()),
                     Err(e) => (message_page("This page can't be reached", &format!("{}<br><br>Check the address or your connection.", esc(&e))), blank, cleaned),
                 }

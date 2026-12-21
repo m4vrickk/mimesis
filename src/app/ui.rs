@@ -155,6 +155,7 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
                     }
                 }
             };
+            crate::storage::flush();
             if tx.send(Response { tab_id: req.tab_id, seq: req.seq, loaded, after }).is_err() {
                 break;
             }
@@ -257,6 +258,7 @@ impl App {
         let base = data_dir.unwrap_or_else(browser::default_data_dir);
         let profile = Profile::open(&base, profile_name);
         let browser = profile.load();
+        crate::storage::init(&profile.dir);
         let (req_tx, req_rx) = channel();
         let (resp_tx, resp_rx) = channel();
         spawn_worker(req_rx, resp_tx);
@@ -623,6 +625,7 @@ impl App {
                 if body.is_empty() {
                     body.push_str("<div class=box>No per-site settings yet. Zoom a page with Ctrl +/- to create one.</div>");
                 }
+                body.push_str("<div class=box><a href=\"mimi:clear-site-data\">Clear all cookies and site storage</a></div>");
                 Some(wrap("Per-site settings", "Zoom, reader mode and permissions remembered for each site.", &body))
             }
             "about:profiles" => {
@@ -659,6 +662,14 @@ impl App {
     pub fn go(&mut self, input: &str) {
         let input = input.trim();
         if input.is_empty() {
+            return;
+        }
+        if input == "mimi:clear-site-data" {
+            // only from our own settings page, never from a web page
+            if matches!(self.browser.tab().url(), "about:site-data" | "about:permissions") {
+                crate::storage::clear_all();
+                self.load_active();
+            }
             return;
         }
         if let Some(rest) = input.strip_prefix("mimi:reopen/") {
@@ -713,6 +724,7 @@ impl App {
 
     pub fn save(&self) {
         let _ = self.profile.save(&self.browser);
+        crate::storage::flush();
     }
 
     /// Apply finished page loads. Returns true if anything changed.

@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- Cookies (including `document.cookie`) and persistent `localStorage`, per profile.
+- Clear cookies and site storage from `about:site-data`.
 - Interactive pages: scripts stay alive and receive clicks, taps and typing.
 - Android `GameActivity` shell with the system keyboard.
 - CSS grid approximation, gradients, box shadows and `::before` / `::after`.

@@ -146,10 +146,10 @@
     getElementsByClassName(c) { return this.documentElement.getElementsByClassName(c); },
     createEvent() { return new Event(''); },
     readyState: 'loading',
-    cookie: '',
     referrer: '',
     hasFocus() { return true; },
   });
+  Object.defineProperty(document, 'cookie', { get() { return N('cookie', 'get'); }, set(v) { N('cookie', 'set', String(v)); }, configurable: true });
   Object.defineProperty(document, 'title', { get() { const t = wrap(+N('root', 'title')); return t ? t.textContent : ''; }, set(v) { const t = wrap(+N('root', 'title')); if (t) t.textContent = v; } });
   Object.defineProperty(document, 'URL', { get() { return g.location.href; } });
   Object.defineProperty(document, 'documentElement', { get() { return wrap(+N('root', 'html')); } });
@@ -185,12 +185,10 @@
   function URL_(href) { this.href = href; const m = /^(\w+:)\/\/([^\/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(href) || []; this.protocol = m[1] || ''; this.host = this.hostname = m[2] || ''; this.pathname = m[3] || '/'; this.search = m[4] || ''; this.hash = m[5] || ''; this.origin = this.protocol + '//' + this.host; this.toString = () => this.href; }
   g.URL = g.URL || URL_;
   g.location = Object.assign(u, { assign() {}, replace() {}, reload() {} });
-  g.navigator = { userAgent: N('ua'), language: 'en-US', languages: ['en-US'], platform: 'Linux', onLine: true, hardwareConcurrency: 1, cookieEnabled: false };
+  g.navigator = { userAgent: N('ua'), language: 'en-US', languages: ['en-US'], platform: 'Linux', onLine: true, hardwareConcurrency: 1, cookieEnabled: true };
   g.screen = { width: +N('vw'), height: +N('vh'), availWidth: +N('vw'), availHeight: +N('vh'), colorDepth: 24 };
   g.innerWidth = +N('vw'); g.innerHeight = +N('vh'); g.devicePixelRatio = 1;
   g.history = { pushState() {}, replaceState() {}, back() {}, forward() {}, length: 1 };
-  g.localStorage = (() => { const m = {}; return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); }, removeItem: (k) => { delete m[k]; }, clear: () => { for (const k in m) delete m[k]; } }; })();
-  g.sessionStorage = g.localStorage;
   g.matchMedia = (q) => ({ matches: false, media: q, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
   g.getComputedStyle = (el) => el.style;
   g.performance = { now: () => now };

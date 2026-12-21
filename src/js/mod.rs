@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use boa_engine::{js_string, Context, JsResult, JsString, JsValue, NativeFunction, Source};
 use url::Url;
+use crate::storage;
 
 use crate::dom::{Dom, NodeData, NodeId, DOCUMENT};
 use crate::{css, html, net};
@@ -111,12 +112,16 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
     if op == "fetch" {
         // args: method, url, "k:v\nk:v" headers, body
         let base = with_host(|h| h.location.clone());
-        let url = match Url::parse(&base).and_then(|b| b.join(&a2s)) {
+        let page = match Url::parse(&base) {
+            Ok(u) => u,
+            Err(e) => return Ok(s(format!("{{\"error\":{}}}", json_escape(&e.to_string())))),
+        };
+        let url = match page.join(&a2s) {
             Ok(u) => u,
             Err(e) => return Ok(s(format!("{{\"error\":{}}}", json_escape(&e.to_string())))),
         };
         let headers: Vec<(String, String)> = a3s.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).filter(|(k, _)| !k.is_empty()).collect();
-        let out = match net::request(&a1s.to_ascii_uppercase(), &url, &headers, a4s.as_bytes()) {
+        let out = match net::request(&a1s.to_ascii_uppercase(), &url, &headers, a4s.as_bytes(), &page) {
             Ok(r) => {
                 let hs: Vec<String> = r.headers.iter().map(|(k, v)| format!("{}:{}", json_escape(&k.to_ascii_lowercase()), json_escape(v))).collect();
                 format!("{{\"status\":{},\"url\":{},\"headers\":{{{}}},\"body\":{}}}", r.status, json_escape(&r.url), hs.join(","), json_escape(&String::from_utf8_lossy(&r.body)))
@@ -124,6 +129,31 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             Err(e) => format!("{{\"error\":{}}}", json_escape(&e)),
         };
         return Ok(s(out));
+    }
+    if op == "cookie" || op == "storage" {
+        // The URL comes from the host, never from the script.
+        let Ok(page) = Url::parse(&with_host(|h| h.location.clone())) else { return Ok(JsValue::null()) };
+        if op == "cookie" {
+            if a1s == "set" {
+                storage::set_cookie(&page, &a2s, true);
+            }
+            return Ok(s(storage::cookie_header(&page, true)));
+        }
+        // args: "local" or "session", action, key, value
+        let session = a1s == "session";
+        return Ok(match a2s.as_str() {
+            "get" => storage::get_item(&page, session, &a3s).map_or(JsValue::null(), s),
+            "set" => JsValue::from(storage::set_item(&page, session, &a3s, &a4s)),
+            "remove" => {
+                storage::remove_item(&page, session, &a3s);
+                JsValue::undefined()
+            }
+            "clear" => {
+                storage::clear_area(&page, session);
+                JsValue::undefined()
+            }
+            _ => s(format!("[{}]", storage::keys(&page, session).iter().map(|k| json_escape(k)).collect::<Vec<_>>().join(","))),
+        });
     }
     let id = a1s.parse::<i64>().unwrap_or(-1);
     let valid = |dom: &Dom| id >= 0 && (id as usize) < dom.nodes.len();
@@ -411,6 +441,7 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Opt
             let (flag, nav) = out.split_once('|').unwrap_or(("0", ""));
             let prevented = flag == "1";
             let nav = Some(nav.to_string()).filter(|n| !n.is_empty()).or_else(|| with_host(|h| h.pending_nav.take()));
+            storage::flush();
             let _ = reply.send(EventReply { dom, log, prevented, nav });
         }
     });
@@ -435,6 +466,14 @@ mod tests {
         let o = r.dom.find_by_id("o").expect("#o");
         let t = r.dom.text_content(o);
         if t.is_empty() { format!("EMPTY log={:?}", r.log) } else { t }
+    }
+
+    #[test]
+    fn cookie_and_storage_survive_reloads() {
+        run("document.cookie='a=1'; localStorage.setItem('n','2'); sessionStorage.x='3';");
+        let t = run("document.getElementById('o').textContent=[document.cookie,localStorage.n,localStorage.length,sessionStorage.getItem('x'),localStorage.getItem('x')].join('|');");
+        assert!(t.starts_with("a=1|2|"), "{t}");
+        assert!(t.ends_with("|3|"), "{t}");
     }
 
     #[test]

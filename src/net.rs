@@ -98,21 +98,31 @@ fn base64_decode(s: &str) -> Vec<u8> {
 }
 
 pub fn fetch(url: &Url) -> Result<Resource, String> {
+    load(url, false)
+}
+
+/// Load a top-level page: sends and stores cookies. Returns the final URL and the text.
+pub fn fetch_document(url: &Url) -> Result<(Url, String), String> {
+    let r = load(url, true)?;
+    Ok((r.url, String::from_utf8_lossy(&r.bytes).into_owned()))
+}
+
+fn load(url: &Url, navigation: bool) -> Result<Resource, String> {
     let start = Instant::now();
     let upgrade = url.scheme() == "http" && !is_local_host(url) && UPGRADE.with(|u| *u.borrow());
     if upgrade {
         let mut https = url.clone();
         if https.set_scheme("https").is_ok() {
-            if let Ok(r) = fetch_inner(&https, start) {
+            if let Ok(r) = fetch_inner(&https, start, navigation) {
                 return Ok(r);
             }
         }
     }
-    fetch_inner(url, start)
+    fetch_inner(url, start, navigation)
 }
 
-fn fetch_inner(url: &Url, start: Instant) -> Result<Resource, String> {
-    let r = fetch_raw(url);
+fn fetch_inner(url: &Url, start: Instant, navigation: bool) -> Result<Resource, String> {
+    let r = if navigation && matches!(url.scheme(), "http" | "https") { http_get(url, true) } else { fetch_raw(url) };
     match &r {
         Ok(res) => record(url, "200".into(), res.bytes.len(), start),
         Err(e) => record(url, format!("ERR {}", e.chars().take(40).collect::<String>()), 0, start),
@@ -152,21 +162,7 @@ fn fetch_raw(url: &Url) -> Result<Resource, String> {
             let bytes = if is_b64 { base64_decode(data) } else { decode_percent(data) };
             Ok(Resource { url: url.clone(), bytes, content_type: if ct.is_empty() { "text/plain".into() } else { ct.into() } })
         }
-        "http" | "https" => {
-            let mut resp = ureq::get(url.as_str())
-                .header("User-Agent", &user_agent())
-                .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-                .call()
-                .map_err(|e| format!("{}: {}", url, e))?;
-            let ct = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/octet-stream")
-                .to_string();
-            let bytes = resp.body_mut().read_to_vec().map_err(|e| e.to_string())?;
-            Ok(Resource { url: url.clone(), bytes, content_type: ct })
-        }
+        "http" | "https" => http_get(url, false),
         other => Err(format!("unsupported scheme: {}", other)),
     }
 }
@@ -184,13 +180,13 @@ pub struct Response {
 }
 
 /// General request for `fetch()`/XHR: any method, non-2xx statuses are returned, not errors.
-pub fn request(method: &str, url: &Url, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+pub fn request(method: &str, url: &Url, headers: &[(String, String)], body: &[u8], page: &Url) -> Result<Response, String> {
     let start = Instant::now();
     let mut url = url.clone();
     if url.scheme() == "http" && !is_local_host(&url) && UPGRADE.with(|u| *u.borrow()) {
         let _ = url.set_scheme("https");
     }
-    let result = request_inner(method, &url, headers, body);
+    let result = request_inner(method, &url, headers, body, page);
     match &result {
         Ok(r) => record(&url, r.status.to_string(), r.body.len(), start),
         Err(e) => record(&url, format!("ERR {}", e.chars().take(40).collect::<String>()), 0, start),
@@ -198,25 +194,121 @@ pub fn request(method: &str, url: &Url, headers: &[(String, String)], body: &[u8
     result
 }
 
-fn request_inner(method: &str, url: &Url, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+fn request_inner(method: &str, url: &Url, headers: &[(String, String)], body: &[u8], page: &Url) -> Result<Response, String> {
     match url.scheme() {
-        "http" | "https" => {
-            ensure_tls();
-            let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-            let mut b = ureq::http::Request::builder().method(method).uri(url.as_str()).header("User-Agent", user_agent());
-            for (k, v) in headers {
-                b = b.header(k.as_str(), v.as_str());
-            }
-            let req = b.body(body.to_vec()).map_err(|e| e.to_string())?;
-            let mut resp = agent.run(req).map_err(|e| e.to_string())?;
-            let status = resp.status().as_u16();
-            let hs = resp.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string()))).collect();
-            let body = resp.body_mut().read_to_vec().map_err(|e| e.to_string())?;
-            Ok(Response { status, url: url.to_string(), headers: hs, body })
-        }
+        // The engine does not enforce CORS, so cookies stay with the page's own origin.
+        "http" | "https" => send(method, url, headers, body, Cookies::Origin(page.origin())),
         _ => {
             let r = fetch_raw(url)?;
             Ok(Response { status: 200, url: url.to_string(), headers: vec![("content-type".into(), r.content_type)], body: r.bytes })
         }
+    }
+}
+
+enum Cookies {
+    /// Subresources: none sent or stored.
+    Never,
+    /// Page navigation.
+    Always,
+    /// Script requests: only while every hop stays on this origin.
+    Origin(url::Origin),
+}
+
+/// One HTTP exchange, following redirects so cookies are handled on every hop.
+fn send(method: &str, url: &Url, headers: &[(String, String)], body: &[u8], mut cookies: Cookies) -> Result<Response, String> {
+    ensure_tls();
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).max_redirects_will_error(false).build().into();
+    let (mut url, mut method, mut body) = (url.clone(), method.to_string(), body.to_vec());
+    let mut headers: Vec<(String, String)> = headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("host")).cloned().collect();
+    for _ in 0..=10 {
+        if matches!(&cookies, Cookies::Origin(o) if *o != url.origin()) {
+            cookies = Cookies::Never;
+        }
+        let with_cookies = !matches!(cookies, Cookies::Never);
+        let mut b = ureq::http::Request::builder().method(method.as_str()).uri(url.as_str()).header("User-Agent", user_agent());
+        for (k, v) in &headers {
+            b = b.header(k.as_str(), v.as_str());
+        }
+        let jar = if with_cookies { crate::storage::cookie_header(&url, false) } else { String::new() };
+        if !jar.is_empty() {
+            b = b.header("Cookie", jar);
+        }
+        let req = b.body(body.clone()).map_err(|e| e.to_string())?;
+        let mut resp = agent.run(req).map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        if with_cookies {
+            for v in resp.headers().get_all("set-cookie") {
+                if let Ok(v) = v.to_str() {
+                    crate::storage::set_cookie(&url, v, false);
+                }
+            }
+        }
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let next = resp.headers().get("location").and_then(|v| v.to_str().ok()).and_then(|l| url.join(l).ok());
+            if let Some(next) = next {
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err("redirect to a non-web address".into());
+                }
+                if matches!(status, 301..=303) && method != "HEAD" {
+                    method = "GET".into();
+                    body.clear();
+                    headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("content-"));
+                }
+                if next.origin() != url.origin() {
+                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                }
+                url = next;
+                continue;
+            }
+        }
+        // never expose Set-Cookie (possibly HttpOnly) to scripts
+        let hs = resp.headers().iter().filter(|(k, _)| k.as_str() != "set-cookie").filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string()))).collect();
+        let body = resp.body_mut().read_to_vec().map_err(|e| e.to_string())?;
+        return Ok(Response { status, url: url.to_string(), headers: hs, body });
+    }
+    Err("too many redirects".into())
+}
+
+/// GET for documents and subresources. The result carries the URL after redirects.
+fn http_get(url: &Url, navigation: bool) -> Result<Resource, String> {
+    let accept = [("Accept".to_string(), "text/html,application/xhtml+xml,*/*;q=0.8".to_string())];
+    let r = send("GET", url, &accept, &[], if navigation { Cookies::Always } else { Cookies::Never })?;
+    if r.status >= 400 {
+        return Err(format!("{}: http status: {}", url, r.status));
+    }
+    let content_type = r.headers.iter().find(|(k, _)| k == "content-type").map_or_else(|| "application/octet-stream".into(), |(_, v)| v.clone());
+    Ok(Resource { url: Url::parse(&r.url).map_err(|e| e.to_string())?, bytes: r.body, content_type })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// Replies to each request with the `Cookie` header it received.
+    fn server() -> Url {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let lines: Vec<String> = BufReader::new(&c).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let got = lines.iter().find_map(|l| l.to_ascii_lowercase().strip_prefix("cookie: ").map(String::from)).unwrap_or_default();
+                let head = if lines[0].contains(" /login ") { "302 Found\r\nLocation: /home\r\nSet-Cookie: sid=abc; HttpOnly" } else { "200 OK" };
+                let _ = write!(c, "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", head, got.len(), got);
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn cookies_over_http() {
+        let base = server();
+        let (url, body) = fetch_document(&base.join("login").unwrap()).unwrap();
+        assert_eq!((url.path(), body.as_str()), ("/home", "sid=abc"));
+        let echo = base.join("echo").unwrap();
+        assert_eq!(request("GET", &echo, &[], &[], &base).unwrap().body, b"sid=abc");
+        let other = Url::parse("https://elsewhere.example/").unwrap();
+        assert!(request("GET", &echo, &[], &[], &other).unwrap().body.is_empty());
+        assert_eq!(fetch_text(&echo).unwrap(), "");
     }
 }

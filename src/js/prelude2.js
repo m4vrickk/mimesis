@@ -273,7 +273,6 @@
   def(doc, 'createAttribute', (n) => ({ name: n, value: '' }));
   def(doc, 'implementation', { createHTMLDocument(t) { const d = Object.create(doc); const html = doc.createElement('html'); const head = doc.createElement('head'); const body = doc.createElement('body'); html.appendChild(head); html.appendChild(body); Object.defineProperties(d, { documentElement: { get: () => html }, body: { get: () => body }, head: { get: () => head } }); d.querySelector = (s) => html.querySelector(s); d.querySelectorAll = (s) => html.querySelectorAll(s); return d; }, hasFeature: () => true });
   def(doc, 'open', noop); def(doc, 'close', noop); def(doc, 'write', (s) => { const d = doc.createElement('div'); d.innerHTML = String(s); (doc.body || doc.documentElement).append(...d.childNodes.slice()); }); def(doc, 'writeln', (s) => doc.write(s + '\n'));
-  def(doc, 'cookie', '');
 
   // ---------- DOMParser / XMLSerializer ----------
   def(g, 'DOMParser', class DOMParser { parseFromString(s, type) { const d = doc.implementation.createHTMLDocument(''); const m = /<body[^>]*>([\s\S]*)<\/body>/i.exec(s); d.body.innerHTML = m ? m[1] : s; const t = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(s); d.title = t ? t[1] : ''; return d; } });
@@ -320,8 +319,22 @@
   def(g, 'caches', { open: () => Promise.resolve({ match: () => Promise.resolve(undefined), put: () => Promise.resolve(), add: () => Promise.resolve(), keys: () => Promise.resolve([]), delete: () => Promise.resolve(false) }), match: () => Promise.resolve(undefined), has: () => Promise.resolve(false), keys: () => Promise.resolve([]), delete: () => Promise.resolve(false) });
 
   // ---------- storage with Storage semantics (also usable as obj[key]) ----------
-  const mkStorage = () => { const m = new Map(); const api = { getItem: (k) => (m.has(String(k)) ? m.get(String(k)) : null), setItem: (k, v) => { m.set(String(k), String(v)); }, removeItem: (k) => { m.delete(String(k)); }, clear: () => m.clear(), key: (i) => Array.from(m.keys())[i] ?? null }; return new Proxy(api, { get(t, p) { if (p === 'length') return m.size; if (p in t) return t[p]; return typeof p === 'string' && m.has(p) ? m.get(p) : undefined; }, set(t, p, v) { m.set(String(p), String(v)); return true; }, deleteProperty(t, p) { m.delete(String(p)); return true; }, has(t, p) { return p in t || m.has(String(p)); }, ownKeys() { return Array.from(m.keys()); }, getOwnPropertyDescriptor(t, p) { return m.has(p) ? { value: m.get(p), enumerable: true, configurable: true, writable: true } : undefined; } }); };
-  g.localStorage = mkStorage(); g.sessionStorage = mkStorage();
+  const mkStorage = (kind) => {
+    const call = (op, k, v) => g.__native('storage', kind, op, String(k), String(v));
+    const keys = () => JSON.parse(call('keys', '', ''));
+    const has = (k) => call('get', k, '') !== null;
+    const set = (k, v) => { if (!call('set', k, v)) { const e = new Error('Storage quota exceeded'); e.name = 'QuotaExceededError'; throw e; } };
+    const api = { getItem: (k) => call('get', k, ''), setItem: set, removeItem: (k) => { call('remove', k, ''); }, clear: () => { call('clear', '', ''); }, key: (i) => keys()[i] ?? null };
+    return new Proxy(api, {
+      get(t, p) { if (p === 'length') return keys().length; if (p in t) return t[p]; return typeof p === 'string' && has(p) ? call('get', p, '') : undefined; },
+      set(t, p, v) { set(p, v); return true; },
+      deleteProperty(t, p) { call('remove', p, ''); return true; },
+      has(t, p) { return p in t || (typeof p === 'string' && has(p)); },
+      ownKeys() { return keys(); },
+      getOwnPropertyDescriptor(t, p) { return typeof p === 'string' && has(p) ? { value: call('get', p, ''), enumerable: true, configurable: true, writable: true } : undefined; },
+    });
+  };
+  g.localStorage = mkStorage('local'); g.sessionStorage = mkStorage('session');
   def(g, 'Storage', class Storage {});
 
   // ---------- Intl (minimal, English only) ----------
