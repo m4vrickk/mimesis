@@ -258,6 +258,8 @@ impl App {
         let base = data_dir.unwrap_or_else(browser::default_data_dir);
         let profile = Profile::open(&base, profile_name);
         let browser = profile.load();
+        // Unit tests run in parallel and must not swap the process-wide store under each other.
+        #[cfg(not(test))]
         crate::storage::init(&profile.dir);
         let (req_tx, req_rx) = channel();
         let (resp_tx, resp_rx) = channel();
