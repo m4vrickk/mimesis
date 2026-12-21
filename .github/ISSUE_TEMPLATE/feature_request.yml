@@ -1,0 +1,13 @@
+name: Feature request
+description: Suggest a web feature or app improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes:
+      label: What do you need, and why?
+      description: Name a page or use case that needs it. Check FEATURES.md first.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Proposed approach
