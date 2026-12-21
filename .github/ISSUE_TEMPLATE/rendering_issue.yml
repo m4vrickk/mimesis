@@ -1,0 +1,23 @@
+name: Page renders incorrectly
+description: A web page looks or acts differently than in other browsers
+labels: [bug]
+body:
+  - type: input
+    attributes:
+      label: Page URL
+      description: Leave empty if you only have a snippet.
+  - type: textarea
+    attributes:
+      label: Minimal HTML
+      render: html
+  - type: textarea
+    attributes:
+      label: Expected and actual
+      description: Screenshots from Mimi and another browser help a lot.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Commit or build
+    validations:
+      required: true
