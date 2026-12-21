@@ -557,13 +557,31 @@ impl<'a> Builder<'a> {
     }
 }
 
-pub fn document_height(b: &LayoutBox) -> f32 {
-    let mut h = b.border_rect.bottom();
-    for c in &b.abs_children {
-        if c.style.position != crate::style::Position::Fixed {
-            h = h.max(document_height(c));
+/// Height of the scrollable document: the root box plus anything that overflows it
+/// (e.g. `html, body { height: 100% }` pages whose content is taller than the viewport).
+/// Content inside an `overflow: hidden/auto` box, and fixed-position boxes, do not extend the page.
+pub fn document_height(root: &LayoutBox) -> f32 {
+    fn extent(b: &LayoutBox, depth: u32, h: &mut f32) {
+        for c in b.children.iter().chain(b.abs_children.iter()) {
+            if c.style.position == crate::style::Position::Fixed {
+                continue;
+            }
+            *h = h.max(c.border_rect.bottom());
+            // html (depth 0) and body (depth 1) overflow propagates to the viewport; deeper boxes clip
+            if depth < 2 || !c.style.clip_overflow {
+                extent(c, depth + 1, h);
+            }
+        }
+        for l in &b.lines {
+            for f in &l.frags {
+                if let crate::layout::Frag::Atomic(ab) = f {
+                    *h = h.max(ab.border_rect.bottom());
+                }
+            }
         }
     }
+    let mut h = root.border_rect.bottom();
+    extent(root, 0, &mut h);
     h
 }
 

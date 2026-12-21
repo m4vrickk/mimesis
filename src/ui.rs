@@ -636,7 +636,7 @@ impl App {
 
     fn page_opts(&self, url: &str) -> RenderOptions {
         let site = self.site_for(url);
-        RenderOptions { width: self.w.max(64), height: self.viewport_h() as u32, full_page: true, dump_layout: false, dump_dom: false, zoom: self.scale * site.zoom }
+        RenderOptions { width: self.w.max(64), height: self.viewport_h() as u32, full_page: true, dump_layout: false, dump_dom: false, zoom: self.scale * site.zoom, site_zoom: site.zoom }
     }
 
     fn load_active(&mut self) {
@@ -1105,8 +1105,8 @@ impl App {
                 self.browser.tab_mut().reader = r;
                 self.load_active();
             }
-            7 => self.zoom_step(1.1),
-            8 => self.zoom_step(1.0 / 1.1),
+            7 => self.zoom_step(1.25),
+            8 => self.zoom_step(0.8),
             9 => {
                 self.browser.close_duplicates();
                 self.after_tab_change();
@@ -1115,6 +1115,11 @@ impl App {
             11 => self.go("about:version"),
             _ => {}
         }
+    }
+
+    /// Zoom the current site (pinch gesture, menu, keyboard).
+    pub fn zoom_by(&mut self, f: f32) {
+        self.zoom_step(f);
     }
 
     fn zoom_step(&mut self, f: f32) {

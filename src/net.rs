@@ -2,7 +2,11 @@
 
 use url::Url;
 
+#[cfg(not(target_os = "android"))]
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (compatible; Mimesis/0.1; +https://github.com/m4vrickk/mimesis)";
+/// Phones identify as a mobile browser so sites send their mobile layout (m.wikipedia.org, etc.).
+#[cfg(target_os = "android")]
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Mimi/0.2";
 
 use std::cell::RefCell;
 use std::time::Instant;

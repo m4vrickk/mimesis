@@ -22,11 +22,14 @@ pub struct RenderOptions {
     pub dump_dom: bool,
     /// Device pixels per CSS pixel (DPI scale); `width`/`height` are in device pixels.
     pub zoom: f32,
+    /// The user's per-site zoom factor (already included in `zoom`); kept so a wide
+    /// `<meta viewport>` can be fitted and still respond to pinch/menu zoom.
+    pub site_zoom: f32,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { width: 1024, height: 768, full_page: true, dump_layout: false, dump_dom: false, zoom: 1.0 }
+        RenderOptions { width: 1024, height: 768, full_page: true, dump_layout: false, dump_dom: false, zoom: 1.0, site_zoom: 1.0 }
     }
 }
 
@@ -398,9 +401,35 @@ fn prepare_for_layout(dom: &mut Dom) {
     }
 }
 
+/// Pages that ask for a fixed wide layout (`<meta name=viewport content="width=1000">`) are laid
+/// out at that width and scaled down to fit the screen, like mobile browsers do.
+fn fit_viewport_meta(dom: &Dom, opts: &mut RenderOptions) {
+    for n in dom.find_all_by_tag("meta") {
+        let Some(el) = dom.element(n) else { continue };
+        if !el.attr("name").map_or(false, |v| v.eq_ignore_ascii_case("viewport")) {
+            continue;
+        }
+        let content = el.attr("content").unwrap_or("").to_ascii_lowercase();
+        for part in content.split(|c| c == ',' || c == ';') {
+            if let Some(v) = part.trim().strip_prefix("width") {
+                let v = v.trim().trim_start_matches('=').trim();
+                if let Ok(w) = v.parse::<f32>() {
+                    let css_w = opts.width as f32 / opts.zoom;
+                    if w >= 320.0 && w > css_w * 1.05 {
+                        opts.zoom = opts.width as f32 / w * opts.site_zoom;
+                    }
+                }
+            }
+        }
+        break;
+    }
+}
+
 pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &FontSystem) -> Rendered {
+    let mut opts = opts;
     let mut log = vec![];
     let dom0 = html::parse(html_src);
+    fit_viewport_meta(&dom0, &mut opts);
     style::set_zoom(opts.zoom);
     let z = style::zoom();
     let vp = (opts.width as f32 / z, opts.height as f32 / z);
@@ -414,6 +443,8 @@ pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &Font
 }
 
 pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>) -> Rendered {
+    let mut opts = opts;
+    fit_viewport_meta(&dom, &mut opts);
     let dom_html = if opts.dump_dom { dom.serialize(0, true) } else { String::new() };
     style::set_zoom(opts.zoom);
     let z = style::zoom();
@@ -653,6 +684,26 @@ mod tests {
         let r = render("<style>p::before{content:'>> '} p::after{content:' <<'}</style><p>mid</p>", 400, 1.0);
         let all: String = r.words.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join(" ");
         assert!(all.contains(">>") && all.contains("mid") && all.contains("<<"), "{}", all);
+    }
+
+    #[test]
+    fn wide_viewport_meta_is_fitted_to_the_screen() {
+        // a 900px-wide box on a page that asks for width=1000 must fit a 1080px-wide phone screen
+        let html = "<meta name=viewport content='width=1000'><body style='margin:0'><div style='width:900px;height:40px;background:#f00'></div>";
+        let r = render(html, 1080, 2.75);
+        let row = &r.canvas.data[(10 * r.canvas.w as usize) * 4..][..r.canvas.w as usize * 4];
+        let red = row.chunks(4).filter(|p| p[0] > 240 && p[1] < 20 && p[2] < 20).count();
+        assert!((red as f32 - 972.0).abs() < 6.0, "expected ~972 red px, got {}", red);
+        // and without the meta it keeps normal mobile scaling (900 css px * 2.75 overflows the screen)
+        let r2 = render("<body style='margin:0'><div style='width:900px;height:40px;background:#f00'></div>", 1080, 2.75);
+        let row2 = &r2.canvas.data[(10 * r2.canvas.w as usize) * 4..][..r2.canvas.w as usize * 4];
+        assert!(row2.chunks(4).filter(|p| p[0] > 240 && p[1] < 20).count() >= 1075);
+    }
+
+    #[test]
+    fn height_100_percent_pages_still_scroll() {
+        let r = render("<style>html,body{height:100%;margin:0}</style><div style='height:3000px;background:#cde'>tall</div>", 400, 1.0);
+        assert!(r.canvas.h >= 3000, "document height {}", r.canvas.h);
     }
 
     #[test]
