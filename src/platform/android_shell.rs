@@ -51,7 +51,6 @@ struct Shell {
     fling: f32,
     // two-finger pinch: starting distance (None when not pinching)
     pinch: Option<f32>,
-    pinch_now: f32,
     // input-method mirror
     ime_active: bool,
     ime_epoch: u64,
@@ -207,7 +206,7 @@ impl Shell {
         let Some(ui) = self.ui.as_mut() else { return InputStatus::Unhandled };
         match ev {
             InputEvent::MotionEvent(m) => {
-                // two fingers: pinch to zoom (applied when the second finger lifts)
+                // two fingers: pinch to zoom (live preview, relayout when a finger lifts)
                 if m.pointer_count() >= 2 {
                     let (a, b) = (m.pointer_at_index(0), m.pointer_at_index(1));
                     let d = ((a.x() - b.x()).powi(2) + (a.y() - b.y()).powi(2)).sqrt();
@@ -216,19 +215,16 @@ impl Shell {
                         self.touch = None; // a pinch is neither a tap nor a scroll
                         self.fling = 0.0;
                     }
-                    self.pinch_now = d;
+                    let start = self.pinch.unwrap_or(1.0);
+                    ui.pinch(d / start, (a.x() + b.x()) / 2.0, (a.y() + b.y()) / 2.0);
+                    self.redraw = true;
                     return InputStatus::Handled;
                 }
-                if let Some(start) = self.pinch.take() {
+                if self.pinch.take().is_some() {
                     // the gesture just dropped to one finger or ended
-                    let ratio = self.pinch_now / start;
-                    if (ratio - 1.0).abs() > 0.12 {
-                        ui.zoom_by(ratio.clamp(0.5, 2.5));
-                        self.redraw = true;
-                    }
-                    if matches!(m.action(), MotionAction::Up | MotionAction::Cancel) || true {
-                        self.touch = None;
-                    }
+                    ui.pinch_end();
+                    self.redraw = true;
+                    self.touch = None;
                     return InputStatus::Handled;
                 }
                 let p = m.pointer_at_index(0);
@@ -357,7 +353,6 @@ fn android_main(app: AndroidApp) {
         last_move: None,
         fling: 0.0,
         pinch: None,
-        pinch_now: 0.0,
         ime_active: false,
         ime_epoch: 0,
         ime_text: String::new(),

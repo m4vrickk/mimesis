@@ -18,7 +18,14 @@ pub struct NetEntry {
     pub ms: u128,
 }
 
+/// Responses kept so that a relayout (zoom) does not download the page again.
+const CACHE_MAX: usize = 16 << 20;
+
+type Cache = std::collections::HashMap<(String, bool), (Url, Vec<u8>, String)>;
+
 thread_local! {
+    static CACHE: RefCell<Cache> = RefCell::new(Cache::new());
+    static PREFER_CACHE: RefCell<bool> = const { RefCell::new(false) };
     static LOG: RefCell<Vec<NetEntry>> = const { RefCell::new(Vec::new()) };
     static UA: RefCell<Option<String>> = const { RefCell::new(None) };
     static UPGRADE: RefCell<bool> = const { RefCell::new(true) };
@@ -32,6 +39,10 @@ pub fn clear_user_agent() {
 }
 pub fn user_agent() -> String {
     UA.with(|u| u.borrow().clone()).unwrap_or_else(|| DEFAULT_USER_AGENT.to_string())
+}
+/// While on, `fetch` and `fetch_document` answer from earlier responses when they can.
+pub fn set_prefer_cache(on: bool) {
+    PREFER_CACHE.with(|p| *p.borrow_mut() = on);
 }
 pub fn set_https_upgrade(on: bool) {
     UPGRADE.with(|u| *u.borrow_mut() = on);
@@ -108,6 +119,30 @@ pub fn fetch_document(url: &Url) -> Result<(Url, String), String> {
 }
 
 fn load(url: &Url, navigation: bool) -> Result<Resource, String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return load_network(url, navigation);
+    }
+    let key = (url.to_string(), navigation);
+    if PREFER_CACHE.with(|p| *p.borrow()) {
+        if let Some((url, bytes, content_type)) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+            return Ok(Resource { url, bytes, content_type });
+        }
+    }
+    let r = load_network(url, navigation)?;
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.remove(&key);
+        if r.bytes.len() <= CACHE_MAX / 4 {
+            if c.values().map(|v| v.1.len()).sum::<usize>() + r.bytes.len() > CACHE_MAX {
+                c.clear();
+            }
+            c.insert(key, (r.url.clone(), r.bytes.clone(), r.content_type.clone()));
+        }
+    });
+    Ok(r)
+}
+
+fn load_network(url: &Url, navigation: bool) -> Result<Resource, String> {
     let start = Instant::now();
     let upgrade = url.scheme() == "http" && !is_local_host(url) && UPGRADE.with(|u| *u.borrow());
     if upgrade {
