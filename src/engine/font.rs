@@ -1,5 +1,6 @@
 //! Font discovery, text shaping (rustybuzz) and glyph rasterization (fontdue).
 
+use std::sync::Arc;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -67,7 +68,7 @@ pub struct FontSystem {
     table: HashMap<(Kind, bool, bool), usize>,
     fallback: Option<usize>,
     default: usize,
-    shape_cache: RefCell<HashMap<(usize, u32, u32, String), Rc<ShapedRun>>>,
+    shape_cache: RefCell<HashMap<(usize, u32, u32, String), Arc<ShapedRun>>>,
     raster_cache: RefCell<HashMap<(usize, u16, u32), Rc<(fontdue::Metrics, Vec<u8>)>>>,
 }
 
@@ -215,7 +216,7 @@ impl FontSystem {
         }
     }
 
-    pub fn shape(&self, font: usize, text: &str, px: f32, letter_spacing: f32) -> Rc<ShapedRun> {
+    pub fn shape(&self, font: usize, text: &str, px: f32, letter_spacing: f32) -> Arc<ShapedRun> {
         let key = (font, px.to_bits(), letter_spacing.to_bits(), text.to_string());
         if let Some(r) = self.shape_cache.borrow().get(&key) {
             return r.clone();
@@ -229,7 +230,7 @@ impl FontSystem {
                 }
             }
         }
-        let rc = Rc::new(run);
+        let rc = Arc::new(run);
         let mut cache = self.shape_cache.borrow_mut();
         if cache.len() >= SHAPE_CACHE_MAX {
             cache.clear();

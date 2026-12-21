@@ -4,6 +4,7 @@
 //!
 //! All coordinates in the resulting tree are absolute page coordinates.
 
+use std::sync::Arc;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -37,8 +38,8 @@ pub struct Image {
 
 #[derive(Default)]
 pub struct Resources {
-    pub node_images: HashMap<NodeId, Rc<Image>>,
-    pub bg_images: HashMap<NodeId, Rc<Image>>,
+    pub node_images: HashMap<NodeId, Arc<Image>>,
+    pub bg_images: HashMap<NodeId, Arc<Image>>,
 }
 
 pub struct TextFrag {
@@ -46,7 +47,7 @@ pub struct TextFrag {
     pub baseline: f32,
     pub width: f32,
     pub text: String,
-    pub run: Rc<ShapedRun>,
+    pub run: Arc<ShapedRun>,
     pub px: f32,
     pub style: Rc<ComputedStyle>,
     pub node: Option<NodeId>,
@@ -98,8 +99,8 @@ pub struct LayoutBox {
     pub decos: Vec<Deco>,
     pub abs_children: Vec<LayoutBox>,
     pub replaced: Replaced,
-    pub image: Option<Rc<Image>>,
-    pub bg_image: Option<Rc<Image>>,
+    pub image: Option<Arc<Image>>,
+    pub bg_image: Option<Arc<Image>>,
     pub marker: Option<Marker>,
     pub last_baseline: Option<f32>,
 }
@@ -1155,7 +1156,7 @@ impl<'a> Layouter<'a> {
             kind: PKind,
         }
         enum PKind {
-            Text { text: String, run: Rc<ShapedRun>, px: f32, style: Rc<ComputedStyle>, width: f32, space: bool, above: f32, below: f32, node: Option<NodeId> },
+            Text { text: String, run: Arc<ShapedRun>, px: f32, style: Rc<ComputedStyle>, width: f32, space: bool, above: f32, below: f32, node: Option<NodeId> },
             Atomic { b: Box<LayoutBox>, w: f32, above: f32, below: f32, ml: f32, mt: f32 },
             Spacer(f32),
         }

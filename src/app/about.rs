@@ -65,7 +65,7 @@ pub fn page(name: &str, fonts: Option<&FontSystem>) -> Option<String> {
             ("js.timer_budget".into(), "2000 ms virtual time, 500 callbacks".into()),
             ("search.default".into(), crate::omnibox::DEFAULT_PROVIDER.into()),
             ("layout.default_viewport".into(), "1024 x 768".into()),
-            ("layout.max_page_height".into(), "16384 px".into()),
+            ("layout.max_page_height".into(), "none in the app, 16384 px for PNG output".into()),
         ])),
         "about:fonts" => {
             let mut rows = vec![];
