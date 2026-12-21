@@ -1431,7 +1431,14 @@ impl App {
         let vh = self.viewport_h();
         if let Some(p) = self.pages.get(&tab.id) {
             let pbg = p.rendered.canvas.data.get(0..3).map(|d| Color { r: d[0], g: d[1], b: d[2], a: 255 }).unwrap_or(WHITE);
-            c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: vh }, pbg, None, 1.0);
+            // only paint the background where the page canvas does not reach (short pages / overscroll)
+            let covered = (p.rendered.canvas.h as f32 - tab.scroll).clamp(0.0, vh);
+            if covered < vh || p.rendered.canvas.w != self.w {
+                c.fill_rect(Rect { x: 0.0, y: top + covered, w: self.w as f32, h: vh - covered }, pbg, None, 1.0);
+                if p.rendered.canvas.w != self.w {
+                    c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: covered }, pbg, None, 1.0);
+                }
+            }
             c.blit_rows(&p.rendered.canvas, tab.scroll as i32, 0, top as i32, vh as i32);
             // find highlights
             if let Some(f) = &self.find {

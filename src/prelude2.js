@@ -340,6 +340,13 @@
       supportedValuesOf: () => [],
     };
   }
+  // DateTimeFormat / NumberFormat / Collator may be called without `new`
+  for (const k of ['DateTimeFormat', 'NumberFormat', 'Collator']) {
+    const C = g.Intl[k]; if (!C || C.__callable) continue;
+    const f = function (...a) { return new C(...a); };
+    f.prototype = C.prototype; f.supportedLocalesOf = C.supportedLocalesOf || ((l) => [].concat(l || [])); f.__callable = true;
+    g.Intl[k] = f;
+  }
   try { if (!Date.prototype.toLocaleDateString || Date.prototype.toLocaleDateString.length === undefined) throw 0; } catch (e) {}
   // ---------- observers that fire once so lazy loaders do not wait forever ----------
   g.IntersectionObserver = class IntersectionObserver { constructor(cb) { this.cb = cb; this.root = null; this.rootMargin = '0px'; this.thresholds = [0]; } observe(el) { const cb = this.cb; g.setTimeout(() => { try { cb([{ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: el.getBoundingClientRect(), intersectionRect: el.getBoundingClientRect(), rootBounds: null, time: g.performance.now() }], this); } catch (e) { N('log', 'error', String(e)); } }, 0); } unobserve() {} disconnect() {} takeRecords() { return []; } };

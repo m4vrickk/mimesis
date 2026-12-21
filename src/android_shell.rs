@@ -135,8 +135,10 @@ impl Shell {
         if let Ok(mut buf) = surface.buffer_mut() {
             if canvas.w == w {
                 let n = buf.len().min((canvas.w * canvas.h) as usize);
-                for (i, px) in canvas.data.chunks_exact(4).take(n).enumerate() {
-                    buf[i] = (px[0] as u32) << 16 | (px[1] as u32) << 8 | px[2] as u32;
+                // RGBA bytes -> 0RGB words; a straight word loop that the compiler vectorises
+                for (dst, src) in buf[..n].iter_mut().zip(canvas.data.chunks_exact(4)) {
+                    let v = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+                    *dst = ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
                 }
             }
             let _ = buf.present();

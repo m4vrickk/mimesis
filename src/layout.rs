@@ -1377,6 +1377,27 @@ impl<'a> Layouter<'a> {
         let main_gap = if is_row { style.column_gap.px_or(cw, 0.0) } else { style.row_gap.px_or(cont_h.unwrap_or(0.0), 0.0) };
         let cross_gap = if is_row { style.row_gap.px_or(cw, 0.0) } else { style.column_gap.px_or(cw, 0.0) };
 
+        // CSS grid is approximated as a wrapping flex row whose items get their track widths
+        let grid_tracks: Option<Vec<f32>> = if style.is_grid {
+            let gap = style.column_gap.px_or(cw, 0.0);
+            let mut tracks = style.grid_cols.clone();
+            if let Some(min) = style.grid_auto_min {
+                let n = (((cw + gap) / (min.max(1.0) + gap)).floor() as usize).clamp(1, 64);
+                tracks = vec![GridTrack::Fr(1.0); n];
+            }
+            if tracks.is_empty() {
+                tracks = vec![GridTrack::Fr(1.0)];
+            }
+            let n = tracks.len();
+            let fixed: f32 = tracks.iter().map(|t| match t { GridTrack::Px(p) => *p, GridTrack::Pct(p) => p * cw / 100.0, _ => 0.0 }).sum();
+            let frs: f32 = tracks.iter().map(|t| match t { GridTrack::Fr(f) => *f, GridTrack::Auto => 1.0, _ => 0.0 }).sum::<f32>().max(0.0001);
+            let free = (cw - gap * (n as f32 - 1.0) - fixed).max(0.0);
+            Some(tracks.iter().map(|t| match t { GridTrack::Px(p) => *p, GridTrack::Pct(p) => p * cw / 100.0, GridTrack::Fr(f) => free * f / frs, GridTrack::Auto => free / frs }).collect())
+        } else {
+            None
+        };
+        let grid_gap = style.column_gap.px_or(cw, 0.0);
+        let mut grid_col = 0usize;
         let mut items: Vec<Item> = vec![];
         for kid in self.kids(node) {
             let class = self.classify(kid);
@@ -1424,6 +1445,25 @@ impl<'a> Layouter<'a> {
                 st.display = Display::Flex;
             }
             st.floated = false;
+            if let Some(tr) = &grid_tracks {
+                let n = tr.len();
+                let span = st.grid_span.clamp(1, n);
+                if grid_col + span > n {
+                    grid_col = 0;
+                }
+                let w: f32 = tr[grid_col..grid_col + span].iter().sum::<f32>() + grid_gap * (span as f32 - 1.0);
+                grid_col += span;
+                if grid_col >= n {
+                    grid_col = 0;
+                }
+                let ml = st.margin[3].px_or(cw, 0.0);
+                let mr = st.margin[1].px_or(cw, 0.0);
+                st.border_box = true;
+                st.width = Length::Px((w - ml - mr - 0.01).max(0.0));
+                st.flex_grow = 0.0;
+                st.flex_shrink = 0.0;
+                st.flex_basis = Length::Auto;
+            }
             let st = Rc::new(st);
             items.push(Item {
                 node: if is_text { None } else { Some(kid) },

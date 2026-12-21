@@ -15,12 +15,17 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(w: u32, h: u32, bg: Color) -> Canvas {
-        let mut data = vec![0u8; (w * h * 4) as usize];
-        for px in data.chunks_exact_mut(4) {
-            px[0] = bg.r;
-            px[1] = bg.g;
-            px[2] = bg.b;
-            px[3] = 255;
+        let n = (w * h * 4) as usize;
+        let mut data = vec![255u8; n];
+        if n >= 4 && (bg.r, bg.g, bg.b) != (255, 255, 255) {
+            // seed one pixel, then double the filled prefix with memcpy (much faster than a per-pixel loop)
+            data[..4].copy_from_slice(&[bg.r, bg.g, bg.b, 255]);
+            let mut filled = 4;
+            while filled < n {
+                let take = filled.min(n - filled);
+                data.copy_within(0..take, filled);
+                filled += take;
+            }
         }
         Canvas { w, h, data }
     }
@@ -309,6 +314,78 @@ struct Builder<'a> {
     seq: usize,
 }
 
+/// Rasterise a linear gradient for a `w` x `h` box (capped so huge boxes stay cheap).
+fn gradient_image(g: &crate::style::Gradient, w: f32, h: f32) -> Option<Rc<Image>> {
+    use crate::style::GradDir;
+    let scale = (1024.0f32 / w.max(h)).min(1.0);
+    let (iw, ih) = (((w * scale).ceil() as u32).max(1), ((h * scale).ceil() as u32).max(1));
+    // resolve stop positions: missing ones are spread evenly between known neighbours
+    let n = g.stops.len();
+    let mut pos: Vec<f32> = g.stops.iter().map(|s| s.1.unwrap_or(f32::NAN)).collect();
+    if pos[0].is_nan() {
+        pos[0] = 0.0;
+    }
+    if pos[n - 1].is_nan() {
+        pos[n - 1] = 1.0;
+    }
+    let mut i = 0;
+    while i < n {
+        if pos[i].is_nan() {
+            let a = i - 1;
+            let mut bi = i;
+            while pos[bi].is_nan() {
+                bi += 1;
+            }
+            for k in i..bi {
+                pos[k] = pos[a] + (pos[bi] - pos[a]) * (k - a) as f32 / (bi - a) as f32;
+            }
+            i = bi;
+        }
+        i += 1;
+    }
+    let (dx, dy) = match g.angle {
+        GradDir::Angle(a) => {
+            let r = a.to_radians();
+            (r.sin(), -r.cos())
+        }
+        GradDir::Corner(sx, sy) => {
+            let (fx, fy) = (h * sx as f32, w * sy as f32);
+            let l = (fx * fx + fy * fy).sqrt().max(0.0001);
+            (fx / l, fy / l)
+        }
+    };
+    let len = (w * dx).abs() + (h * dy).abs();
+    let mut rgba = vec![0u8; (iw * ih * 4) as usize];
+    for y in 0..ih {
+        for x in 0..iw {
+            let px = (x as f32 + 0.5) / iw as f32 * w - w / 2.0;
+            let py = (y as f32 + 0.5) / ih as f32 * h - h / 2.0;
+            let t = ((px * dx + py * dy) / len.max(0.0001) + 0.5).clamp(0.0, 1.0);
+            // find the segment
+            let mut j = 0;
+            while j + 1 < n - 1 && t > pos[j + 1] {
+                j += 1;
+            }
+            let (t0, t1) = (pos[j], pos[j + 1]);
+            let f = if t1 > t0 { ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) } else { 1.0 };
+            let (c0, c1) = (g.stops[j].0, g.stops[j + 1].0);
+            // interpolate premultiplied so fades to transparent have no dark fringe
+            let (a0, a1) = (c0.a as f32, c1.a as f32);
+            let a = a0 + (a1 - a0) * f;
+            let ch = |u: u8, v: u8| -> f32 { (u as f32 * a0 / 255.0) * (1.0 - f) + (v as f32 * a1 / 255.0) * f };
+            let o = ((y * iw + x) * 4) as usize;
+            if a > 0.5 {
+                let k = 255.0 / a;
+                rgba[o] = (ch(c0.r, c1.r) * k).clamp(0.0, 255.0) as u8;
+                rgba[o + 1] = (ch(c0.g, c1.g) * k).clamp(0.0, 255.0) as u8;
+                rgba[o + 2] = (ch(c0.b, c1.b) * k).clamp(0.0, 255.0) as u8;
+                rgba[o + 3] = a.round() as u8;
+            }
+        }
+    }
+    Some(Rc::new(Image { w: iw, h: ih, rgba }))
+}
+
 fn intersect(a: Option<Rect>, b: Rect) -> Rect {
     match a {
         None => b,
@@ -348,8 +425,33 @@ impl<'a> Builder<'a> {
         let radius = Self::radius_of(b);
 
         if visible && b.node.is_some() {
+            if let Some(sh) = &s.box_shadow {
+                let r = b.border_rect;
+                if r.w > 0.0 && r.h > 0.0 && sh.color.a > 0 {
+                    let steps = ((sh.blur / 2.0).ceil() as usize).clamp(1, 10);
+                    let a = sh.color.a as f32 / 255.0;
+                    let per = 1.0 - (1.0 - a).powf(1.0 / steps as f32);
+                    for k in 0..steps {
+                        let grow = sh.spread + sh.blur * 0.5 * (1.0 - k as f32 / steps as f32);
+                        let rr = Rect { x: r.x + sh.dx - grow, y: r.y + sh.dy - grow, w: r.w + 2.0 * grow, h: r.h + 2.0 * grow };
+                        if rr.w <= 0.0 || rr.h <= 0.0 {
+                            continue;
+                        }
+                        let col = Color { a: (per * 255.0).round().clamp(1.0, 255.0) as u8, ..sh.color };
+                        self.push(z, clip, opacity, Kind::Rect { rect: rr, color: col, radius: radius + grow.max(0.0) });
+                    }
+                }
+            }
             if s.background_color.a > 0 && s.mask_image.is_none() && b.border_rect.w > 0.0 && b.border_rect.h > 0.0 {
                 self.push(z, clip, opacity, Kind::Rect { rect: b.border_rect, color: s.background_color, radius });
+            }
+            if let Some(g) = &s.gradient {
+                let r = b.border_rect;
+                if r.w > 0.0 && r.h > 0.0 {
+                    if let Some(img) = gradient_image(g, r.w, r.h) {
+                        self.push(z, clip, opacity, Kind::Image { rect: r, img });
+                    }
+                }
             }
             if let Some(img) = &b.bg_image {
                 let pr = b.padding_rect();

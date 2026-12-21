@@ -6,7 +6,38 @@ use std::rc::Rc;
 use crate::css::{self, Color, Declaration, Stylesheet};
 use crate::dom::{Dom, NodeData, NodeId, DOCUMENT};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gradient {
+    /// CSS angle in degrees (0 = to top, 90 = to right) or a corner direction
+    pub angle: GradDir,
+    pub stops: Vec<(Color, Option<f32>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradDir {
+    Angle(f32),
+    /// (x_sign, y_sign): `to bottom right` = (1, 1)
+    Corner(i8, i8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GridTrack {
+    Px(f32),
+    Pct(f32),
+    Fr(f32),
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Length {
     Auto,
     Px(f32),
@@ -146,6 +177,8 @@ pub struct ComputedStyle {
     pub background_image: Option<String>,
     /// `mask-image: url(..)`; painted as a tinted, centred, contained image (see paint.rs)
     pub mask_image: Option<String>,
+    pub gradient: Option<Rc<Gradient>>,
+    pub box_shadow: Option<Shadow>,
 
     pub font_size: f32,
     pub font_weight: u16,
@@ -179,6 +212,13 @@ pub struct ComputedStyle {
 
     pub flex_direction: FlexDirection,
     pub flex_wrap: bool,
+    /// `display: grid` is laid out as a wrapping flex row with computed track widths
+    pub is_grid: bool,
+    pub grid_cols: Vec<GridTrack>,
+    /// `repeat(auto-fill|auto-fit, minmax(MIN, 1fr))`: the minimum track width
+    pub grid_auto_min: Option<f32>,
+    /// `grid-column: span N` (usize::MAX = whole row)
+    pub grid_span: usize,
     pub justify_content: Justify,
     pub align_items: Align,
     pub align_self: Option<Align>,
@@ -206,6 +246,8 @@ impl Default for ComputedStyle {
             background_color: Color::TRANSPARENT,
             background_image: None,
             mask_image: None,
+            gradient: None,
+            box_shadow: None,
             font_size: 16.0,
             font_weight: 400,
             italic: false,
@@ -235,6 +277,10 @@ impl Default for ComputedStyle {
             inset: [Length::Auto; 4],
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
+            is_grid: false,
+            grid_cols: vec![],
+            grid_auto_min: None,
+            grid_span: 1,
             justify_content: Justify::Start,
             align_items: Align::Stretch,
             align_self: None,
@@ -372,6 +418,203 @@ fn parse_length(value: &str, lc: &LenCtx) -> Option<Length> {
 }
 
 /// Minimal calc evaluator; values are (percent, px) pairs.
+fn split_tokens(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut depth) = (vec![], String::new(), 0i32);
+    for c in s.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// First `linear-gradient(...)` / `radial-gradient(...)` found in a `background-image` value.
+fn parse_gradient(v: &str, lc: &LenCtx) -> Option<Gradient> {
+    let lower = v.to_ascii_lowercase();
+    let start = ["linear-gradient(", "repeating-linear-gradient(", "radial-gradient(", "conic-gradient("].iter().filter_map(|k| lower.find(k).map(|i| (i, *k))).min()?;
+    let open = start.0 + start.1.len();
+    // matching close paren
+    let mut depth = 1;
+    let mut end = None;
+    for (i, c) in v[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let inner = &v[open..end?];
+    let mut dir = GradDir::Angle(180.0);
+    let mut stops = vec![];
+    for (i, part) in css::split_top_level(inner, ',').into_iter().enumerate() {
+        let p = part.trim();
+        let pl = p.to_ascii_lowercase();
+        if i == 0 {
+            if let Some(a) = pl.strip_suffix("deg") {
+                if let Ok(d) = a.trim().parse::<f32>() {
+                    dir = GradDir::Angle(d);
+                    continue;
+                }
+            }
+            if let Some(a) = pl.strip_suffix("turn") {
+                if let Ok(d) = a.trim().parse::<f32>() {
+                    dir = GradDir::Angle(d * 360.0);
+                    continue;
+                }
+            }
+            if let Some(rest) = pl.strip_prefix("to ") {
+                let (mut x, mut y) = (0i8, 0i8);
+                for w in rest.split_whitespace() {
+                    match w {
+                        "right" => x = 1,
+                        "left" => x = -1,
+                        "bottom" => y = 1,
+                        "top" => y = -1,
+                        _ => {}
+                    }
+                }
+                dir = match (x, y) {
+                    (0, -1) => GradDir::Angle(0.0),
+                    (1, 0) => GradDir::Angle(90.0),
+                    (0, 1) => GradDir::Angle(180.0),
+                    (-1, 0) => GradDir::Angle(270.0),
+                    (x, y) => GradDir::Corner(x, y),
+                };
+                continue;
+            }
+            if pl.starts_with("circle") || pl.starts_with("ellipse") || pl.starts_with("from ") || pl.starts_with("closest") || pl.starts_with("farthest") || pl.contains(" at ") {
+                continue;
+            }
+        }
+        let toks = split_tokens(p);
+        let mut color = None;
+        let mut pos = None;
+        for t in toks {
+            if let Some(c) = css::parse_color(&t.to_ascii_lowercase()) {
+                color = Some(c);
+            } else if let Some(pct) = t.strip_suffix('%') {
+                pos = pct.parse::<f32>().ok().map(|x| x / 100.0);
+            } else if let Some(Length::Px(_)) = parse_length(&t, lc) {
+                // px stop positions are spread evenly instead
+            }
+        }
+        if let Some(c) = color {
+            stops.push((c, pos));
+        }
+    }
+    if stops.len() < 2 {
+        return None;
+    }
+    Some(Gradient { angle: dir, stops })
+}
+
+fn parse_grid_tracks(v: &str, lc: &LenCtx, style: &mut ComputedStyle) {
+    fn one(tok: &str, lc: &LenCtx, out: &mut Vec<GridTrack>, auto_min: &mut Option<f32>) {
+        let t = tok.trim();
+        if t.is_empty() || t.starts_with('[') {
+            return;
+        }
+        if let Some(inner) = t.strip_prefix("repeat(").and_then(|x| x.strip_suffix(')')) {
+            let parts = css::split_top_level(inner, ',');
+            if parts.len() < 2 {
+                return;
+            }
+            let count = parts[0].trim();
+            let body = parts[1..].join(",");
+            if count == "auto-fill" || count == "auto-fit" {
+                // minmax(MIN, 1fr) or a fixed width
+                let b = body.trim();
+                let min = if let Some(m) = b.strip_prefix("minmax(").and_then(|x| x.strip_suffix(')')) { css::split_top_level(m, ',').first().map(|x| x.trim().to_string()) } else { Some(b.to_string()) };
+                if let Some(Length::Px(px)) = min.and_then(|m| parse_length(&m, lc)) {
+                    *auto_min = Some(px);
+                }
+                return;
+            }
+            let n: usize = count.parse().unwrap_or(1).min(64);
+            let mut inner_tracks = vec![];
+            let mut dummy = None;
+            for tk in split_ws(&body) {
+                one(&tk, lc, &mut inner_tracks, &mut dummy);
+            }
+            for _ in 0..n {
+                out.extend(inner_tracks.iter().copied());
+            }
+            return;
+        }
+        if let Some(inner) = t.strip_prefix("minmax(").and_then(|x| x.strip_suffix(')')) {
+            let parts = css::split_top_level(inner, ',');
+            if let Some(max) = parts.get(1) {
+                return one(max.trim(), lc, out, auto_min);
+            }
+        }
+        if let Some(f) = t.strip_suffix("fr") {
+            out.push(GridTrack::Fr(f.trim().parse().unwrap_or(1.0)));
+        } else if t == "auto" || t.contains("content") {
+            out.push(GridTrack::Auto);
+        } else {
+            match parse_length(t, lc) {
+                Some(Length::Px(p)) => out.push(GridTrack::Px(p)),
+                Some(Length::Percent(p)) => out.push(GridTrack::Pct(p)),
+                _ => out.push(GridTrack::Auto),
+            }
+        }
+    }
+    fn split_ws(s: &str) -> Vec<String> {
+        let (mut out, mut cur, mut depth) = (vec![], String::new(), 0i32);
+        for c in s.chars() {
+            match c {
+                '(' | '[' => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                ')' | ']' => {
+                    depth -= 1;
+                    cur.push(c);
+                }
+                c if c.is_whitespace() && depth == 0 => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+    let mut tracks = vec![];
+    let mut auto_min = None;
+    for tk in split_ws(v) {
+        one(&tk, lc, &mut tracks, &mut auto_min);
+    }
+    style.grid_cols = tracks;
+    style.grid_auto_min = auto_min;
+}
+
 fn eval_calc(expr: &str, lc: &LenCtx) -> Option<(f32, f32)> {
     #[derive(Clone, Copy)]
     struct V(f32, f32, bool); // pct, px, is_plain_number
@@ -581,12 +824,17 @@ fn apply_property(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str,
 
     match name {
         "display" => {
+            style.is_grid = lv == "grid" || lv == "inline-grid";
+            if style.is_grid {
+                style.flex_wrap = true;
+            }
             style.display = match lv.as_str() {
                 "none" => Display::None,
-                "block" | "flow-root" | "table" | "grid" | "table-row-group" | "table-caption" => Display::Block,
+                "block" | "flow-root" | "table" | "table-row-group" | "table-caption" => Display::Block,
                 "inline" => Display::Inline,
-                "inline-block" | "inline-table" | "inline-grid" => Display::InlineBlock,
-                "flex" | "table-row" => Display::Flex,
+                "inline-block" | "inline-table" => Display::InlineBlock,
+                "grid" | "flex" | "table-row" => Display::Flex,
+                "inline-grid" => Display::InlineFlex,
                 "inline-flex" => Display::InlineFlex,
                 "list-item" => Display::ListItem,
                 "table-cell" => Display::Block,
@@ -633,6 +881,40 @@ fn apply_property(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str,
         }
         "background-image" => {
             style.background_image = if lv == "none" { None } else { css::extract_url(v) };
+            style.gradient = None;
+            if let Some(g) = parse_gradient(v, lc) {
+                if style.background_color.a == 0 && lv.contains("radial-gradient(") || lv.contains("conic-gradient(") {
+                    // not drawn: fall back to a flat colour so text stays readable on it
+                    if let Some((c, _)) = g.stops.first() {
+                        style.background_color = *c;
+                    }
+                } else if !lv.contains("radial-gradient(") && !lv.contains("conic-gradient(") {
+                    style.gradient = Some(Rc::new(g));
+                }
+            }
+        }
+        "box-shadow" => {
+            style.box_shadow = None;
+            if lv != "none" {
+                for layer in css::split_top_level(v, ',') {
+                    let l = layer.trim();
+                    if l.to_ascii_lowercase().contains("inset") {
+                        continue;
+                    }
+                    let (mut nums, mut color) = (vec![], Color { r: 0, g: 0, b: 0, a: 64 });
+                    for tok in split_tokens(l) {
+                        if let Some(Length::Px(p)) = parse_length(&tok, lc) {
+                            nums.push(p);
+                        } else if let Some(c) = css::parse_color(&tok.to_ascii_lowercase()) {
+                            color = c;
+                        }
+                    }
+                    if nums.len() >= 2 {
+                        style.box_shadow = Some(Shadow { dx: nums[0], dy: nums[1], blur: nums.get(2).copied().unwrap_or(0.0).max(0.0), spread: nums.get(3).copied().unwrap_or(0.0), color });
+                        break;
+                    }
+                }
+            }
         }
         "mask-image" | "-webkit-mask-image" => {
             style.mask_image = if lv == "none" { None } else { css::extract_url(v) };
@@ -764,6 +1046,31 @@ fn apply_property(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str,
         "flex-grow" => style.flex_grow = lv.parse().unwrap_or(0.0),
         "flex-shrink" => style.flex_shrink = lv.parse().unwrap_or(1.0),
         "flex-basis" => set_len(&mut style.flex_basis, &lv, lc),
+        "grid-template-columns" => {
+            style.grid_cols.clear();
+            style.grid_auto_min = None;
+            parse_grid_tracks(&lv, lc, style);
+        }
+        "grid-column" | "grid-column-end" => {
+            // `span 2`, `1 / -1`, `1 / span 3`, `2 / 4`
+            let t = lv.replace(' ', "");
+            style.grid_span = if let Some(n) = t.strip_prefix("span") {
+                n.parse().unwrap_or(1)
+            } else if let Some((a, b)) = t.split_once('/') {
+                if b == "-1" {
+                    usize::MAX
+                } else if let Some(n) = b.strip_prefix("span") {
+                    n.parse().unwrap_or(1)
+                } else {
+                    match (a.parse::<i32>(), b.parse::<i32>()) {
+                        (Ok(a), Ok(b)) if b > a => (b - a) as usize,
+                        _ => 1,
+                    }
+                }
+            } else {
+                1
+            };
+        }
         "row-gap" => set_len(&mut style.row_gap, &lv, lc),
         "column-gap" => set_len(&mut style.column_gap, &lv, lc),
         "order" => style.order = lv.parse().unwrap_or(0),

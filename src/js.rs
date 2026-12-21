@@ -422,3 +422,43 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Opt
         Err(_) => (ScriptResult { dom: fallback, log: vec!["js session crashed during load".into()] }, None),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(body: &str) -> String {
+        let html = format!("<html><body><p id=o></p><script>{}</script></body></html>", body);
+        let dom = crate::html::parse(&html);
+        let base = Url::parse("https://example.com/a/b?x=1").unwrap();
+        let r = run_scripts(dom, &base, (800.0, 600.0));
+        let o = r.dom.find_by_id("o").expect("#o");
+        let t = r.dom.text_content(o);
+        if t.is_empty() { format!("EMPTY log={:?}", r.log) } else { t }
+    }
+
+    #[test]
+    fn url_and_params() {
+        let t = run("var u=new URL('../c/d?q=a+b&z=1#h','https://example.com/a/b/e');document.getElementById('o').textContent=[u.href,u.searchParams.get('q'),u.hash,new URLSearchParams({a:'1',b:'x y'}).toString()].join('|');");
+        assert_eq!(t, "https://example.com/a/c/d?q=a+b&z=1#h|a b|#h|a=1&b=x+y");
+    }
+
+    #[test]
+    fn base64_and_storage_and_dataset() {
+        let t = run("localStorage.setItem('k','v');var d=document.createElement('div');d.setAttribute('data-foo-bar','7');document.getElementById('o').textContent=[btoa('hello'),atob('aGVsbG8='),localStorage.getItem('k'),d.dataset.fooBar,matchMedia('(max-width: 900px)').matches].join('|');");
+        assert_eq!(t, "aGVsbG8=|hello|v|7|true");
+    }
+
+    #[test]
+    fn events_and_history() {
+        let t = run("var n=0;document.addEventListener('click',function(){n++});document.body.dispatchEvent(new MouseEvent('click',{bubbles:true}));history.pushState({a:1},'','/x/y');document.getElementById('o').textContent=[n,location.pathname,history.state.a,typeof KeyboardEvent,Intl.NumberFormat('en').format(1234.5)].join('|');");
+        assert_eq!(t, "1|/x/y|1|function|1,234.5");
+    }
+
+    #[test]
+    fn location_assign_requests_navigation() {
+        // handled by the session loop; here we only check the call does not throw
+        let t = run("location.assign('/next');document.getElementById('o').textContent='ok';");
+        assert_eq!(t, "ok");
+    }
+}

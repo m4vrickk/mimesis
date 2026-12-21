@@ -248,6 +248,130 @@ fn load_sheet(text: &str, base: &Url, vp: (f32, f32), depth: u32, out: &mut Vec<
     out.push(sheet);
 }
 
+/// Decode a CSS `content:` value into text. `None` means "no generated box".
+fn pseudo_content(v: &str, dom: &Dom, n: NodeId) -> Option<String> {
+    let t = v.trim();
+    let tl = t.to_ascii_lowercase();
+    if tl == "none" || tl == "normal" || t.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let cs: Vec<char> = t.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '"' || c == '\'' {
+            let q = c;
+            i += 1;
+            while i < cs.len() && cs[i] != q {
+                if cs[i] == '\\' && i + 1 < cs.len() {
+                    i += 1;
+                    if cs[i].is_ascii_hexdigit() {
+                        let mut hex = String::new();
+                        while i < cs.len() && cs[i].is_ascii_hexdigit() && hex.len() < 6 {
+                            hex.push(cs[i]);
+                            i += 1;
+                        }
+                        if i < cs.len() && cs[i] == ' ' {
+                            i += 1;
+                        }
+                        if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                            out.push(if ch == '\n' { ' ' } else { ch });
+                        }
+                        continue;
+                    }
+                    out.push(cs[i]);
+                } else {
+                    out.push(cs[i]);
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if tl[..].get(char_pos(&cs, i)..).map_or(false, |r| r.starts_with("attr(")) {
+            let rest: String = cs[i + 5..].iter().collect();
+            if let Some(end) = rest.find(')') {
+                let name = rest[..end].trim();
+                if let Some(v) = dom.element(n).and_then(|e| e.attr(name)) {
+                    out.push_str(v);
+                }
+                i += 5 + end + 1;
+            } else {
+                break;
+            }
+        } else if tl[..].get(char_pos(&cs, i)..).map_or(false, |r| r.starts_with("open-quote")) {
+            out.push('\u{201c}');
+            i += 10;
+        } else if tl[..].get(char_pos(&cs, i)..).map_or(false, |r| r.starts_with("close-quote")) {
+            out.push('\u{201d}');
+            i += 11;
+        } else {
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn char_pos(cs: &[char], i: usize) -> usize {
+    cs[..i].iter().map(|c| c.len_utf8()).sum()
+}
+
+/// `::before` / `::after` become real inline boxes so they lay out and paint like any content.
+fn inject_pseudo_elements(dom: &mut Dom, sheets: &[Stylesheet]) {
+    let mut rules: Vec<(&str, &css::Selector, &Vec<css::Declaration>)> = vec![];
+    for sh in sheets {
+        for r in &sh.rules {
+            for sel in &r.selectors {
+                if let Some(pe) = &sel.pseudo_element {
+                    if pe == "before" || pe == "after" {
+                        rules.push((pe.as_str(), sel, &r.declarations));
+                    }
+                }
+            }
+        }
+    }
+    if rules.is_empty() {
+        return;
+    }
+    for n in dom.descendants(0) {
+        if dom.element(n).is_none() || matches!(dom.tag(n), Some("script" | "style" | "head" | "html" | "title" | "meta" | "link" | "br" | "img" | "input")) {
+            continue;
+        }
+        for kind in ["before", "after"] {
+            let mut decls: Vec<(String, String)> = vec![];
+            let mut content: Option<String> = None;
+            for (pe, sel, ds) in &rules {
+                if *pe == kind && css::matches_selector(dom, n, sel) {
+                    for d in ds.iter() {
+                        if d.name == "content" {
+                            content = Some(d.value.clone());
+                        } else {
+                            decls.retain(|x| x.0 != d.name);
+                            decls.push((d.name.clone(), d.value.clone()));
+                        }
+                    }
+                }
+            }
+            let Some(text) = content.and_then(|c| pseudo_content(&c, dom, n)) else { continue };
+            let span = dom.create_element("span");
+            let style = decls.iter().map(|(k, v)| format!("{}:{}", k, v)).collect::<Vec<_>>().join(";");
+            if let Some(el) = dom.element_mut(span) {
+                el.set_attr("style", &style);
+                el.set_attr("data-mimi-pseudo", kind);
+            }
+            if !text.is_empty() {
+                let t = dom.create_text(&text);
+                dom.append(span, t);
+            }
+            if kind == "before" {
+                let first = dom.children(n).first().copied();
+                dom.insert_before(n, span, first);
+            } else {
+                dom.append(n, span);
+            }
+        }
+    }
+}
+
 /// Add synthetic text children for form controls so they render their value.
 fn prepare_for_layout(dom: &mut Dom) {
     let ids: Vec<NodeId> = dom.descendants(0);
@@ -296,6 +420,7 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
     let css_vp = (opts.width as f32 / z, opts.height as f32 / z);
     let vp = (opts.width as f32, opts.height as f32);
     let author = collect_sheets(&dom, base, css_vp, &mut log);
+    inject_pseudo_elements(&mut dom, &author);
     prepare_for_layout(&mut dom);
     let ua = Stylesheet::parse(style::UA_CSS, css_vp);
     let styles = style::compute_styles(&dom, &ua, &author, StyleCtx { viewport_w: vp.0, viewport_h: vp.1 });
@@ -477,6 +602,64 @@ mod tests {
         let (n1, n2) = (first(&a), first(&b));
         assert!(n1 >= 95 && n1 <= 101, "{}", n1);
         assert!(n2 >= 190 && n2 <= 202, "{}", n2);
+    }
+
+    fn word_x(r: &Rendered, w: &str) -> f32 {
+        r.words.iter().find(|x| x.text == w).unwrap_or_else(|| panic!("word {} not found", w)).rect.x
+    }
+    fn word_y(r: &Rendered, w: &str) -> f32 {
+        r.words.iter().find(|x| x.text == w).unwrap_or_else(|| panic!("word {} not found", w)).rect.y
+    }
+
+    #[test]
+    fn grid_lays_out_columns_and_wraps() {
+        let r = render("<div style='display:grid;grid-template-columns:repeat(3,1fr);gap:10px'><span>aa</span><span>bb</span><span>cc</span><span>dd</span></div>", 600, 1.0);
+        assert!(word_x(&r, "aa") < word_x(&r, "bb") && word_x(&r, "bb") < word_x(&r, "cc"));
+        assert!((word_y(&r, "aa") - word_y(&r, "cc")).abs() < 2.0, "first three share a row");
+        assert!(word_y(&r, "dd") > word_y(&r, "aa") + 5.0, "fourth wraps to a new row");
+        assert!(word_x(&r, "dd") <= word_x(&r, "aa") + 1.0, "and starts at column one");
+    }
+
+    #[test]
+    fn modern_selectors_and_at_rules() {
+        let css = ".a:is(.x,.a){color:#0f0} .b:not(.q,.r){color:#00f} @supports not (display:grid){.c{color:#f00}} @supports (display:grid){.c{color:#0f0}} .d{& span{color:#0f0}}";
+        let html = format!("<style>{}</style><p class=a>aa</p><p class=b>bb</p><p class=c>cc</p><div class=d><span>dd</span></div>", css);
+        let r = render(&html, 400, 1.0);
+        let at = |w: &str| {
+            let wr = r.words.iter().find(|x| x.text == w).unwrap();
+            let (x, y) = ((wr.rect.x + wr.rect.w / 2.0) as usize, (wr.rect.y + wr.rect.h / 2.0) as usize);
+            // scan the word's rows for any strongly coloured pixel
+            let mut best = (0u8, 0u8, 0u8);
+            for yy in y.saturating_sub(6)..y + 6 {
+                for xx in (wr.rect.x as usize)..(wr.rect.x + wr.rect.w) as usize {
+                    let o = (yy * r.canvas.w as usize + xx) * 4;
+                    let p = (r.canvas.data[o], r.canvas.data[o + 1], r.canvas.data[o + 2]);
+                    if (p.0 as u32 + p.1 as u32 + p.2 as u32) < (best.0 as u32 + best.1 as u32 + best.2 as u32) || best == (0, 0, 0) && p != (0, 0, 0) {
+                        best = p;
+                    }
+                }
+            }
+            let _ = x;
+            best
+        };
+        assert!(at("aa").1 > 150 && at("aa").0 < 100, ":is list matches second alternative {:?}", at("aa"));
+        assert!(at("bb").2 > 150 && at("bb").0 < 100, ":not list {:?}", at("bb"));
+        assert!(at("cc").1 > 150 && at("cc").0 < 100, "@supports picks the supported branch {:?}", at("cc"));
+        assert!(at("dd").1 > 150 && at("dd").0 < 100, "css nesting {:?}", at("dd"));
+    }
+
+    #[test]
+    fn pseudo_elements_generate_text() {
+        let r = render("<style>p::before{content:'>> '} p::after{content:' <<'}</style><p>mid</p>", 400, 1.0);
+        let all: String = r.words.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join(" ");
+        assert!(all.contains(">>") && all.contains("mid") && all.contains("<<"), "{}", all);
+    }
+
+    #[test]
+    fn svg_images_and_masks_paint() {
+        let r = render("<img src='data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\"><rect width=\"40\" height=\"40\" fill=\"%23ff0000\"/></svg>'>", 200, 1.0);
+        let reds = r.canvas.data.chunks(4).filter(|p| p[0] > 240 && p[1] < 20 && p[2] < 20).count();
+        assert!(reds > 1000, "svg rect should paint ~1600 red pixels, got {}", reds);
     }
 }
 
