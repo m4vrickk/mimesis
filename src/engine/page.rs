@@ -1,5 +1,6 @@
 //! Page pipeline: load -> parse -> styles -> layout -> paint.
 
+use std::sync::Arc;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -13,11 +14,31 @@ use crate::paint::{self, Canvas};
 use crate::style::{self, StyleCtx};
 use crate::{html, net};
 
+/// Screens of pixels kept around the scroll position of a windowed page.
+pub const WINDOW_SCREENS: u32 = 3;
+const MAX_WINDOWED_HEIGHT: u32 = 4_000_000;
+
+impl Rendered {
+    /// Make sure the rows `scroll..scroll + view` are in `canvas`.
+    pub fn show(&mut self, fonts: &FontSystem, scroll: u32, view: u32) {
+        let Some(list) = &self.list else { return };
+        let end = (scroll + view).min(self.height);
+        if scroll >= self.top && end <= self.top + self.canvas.h {
+            return;
+        }
+        let rows = view.saturating_mul(WINDOW_SCREENS).min(self.height);
+        self.top = scroll.saturating_sub(view).min(self.height - rows);
+        self.canvas = list.paint(fonts, self.canvas.w, self.top, rows);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct RenderOptions {
     pub width: u32,
     pub height: u32,
     pub full_page: bool,
+    /// Paint only a band of the page and keep a display list for the rest.
+    pub windowed: bool,
     pub dump_layout: bool,
     pub dump_dom: bool,
     /// Device pixels per CSS pixel (DPI scale); `width`/`height` are in device pixels.
@@ -29,12 +50,17 @@ pub struct RenderOptions {
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { width: 1024, height: 768, full_page: true, dump_layout: false, dump_dom: false, zoom: 1.0, site_zoom: 1.0 }
+        RenderOptions { width: 1024, height: 768, full_page: true, windowed: false, dump_layout: false, dump_dom: false, zoom: 1.0, site_zoom: 1.0 }
     }
 }
 
 pub struct Rendered {
+    /// The whole page, or for a windowed render the rows from `top`.
     pub canvas: Canvas,
+    pub top: u32,
+    /// Height of the whole page.
+    pub height: u32,
+    pub list: Option<paint::DisplayList>,
     pub title: String,
     pub log: Vec<String>,
     pub layout_dump: String,
@@ -168,7 +194,7 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
 }
 
 /// Rasterise an SVG at its intrinsic size (icons, logos). Text inside SVGs is not supported.
-fn decode_svg(bytes: &[u8]) -> Option<Rc<Image>> {
+fn decode_svg(bytes: &[u8]) -> Option<Arc<Image>> {
     use resvg::{tiny_skia, usvg};
     let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
     let size = tree.size();
@@ -187,11 +213,11 @@ fn decode_svg(bytes: &[u8]) -> Option<Rc<Image>> {
             }
         }
     }
-    Some(Rc::new(Image { w, h, rgba }))
+    Some(Arc::new(Image { w, h, rgba }))
 }
 
 /// A CSS mask is an alpha stencil: keep the colour, take the alpha from the image.
-fn tint(img: &Image, c: crate::css::Color) -> Rc<Image> {
+fn tint(img: &Image, c: crate::css::Color) -> Arc<Image> {
     let mut rgba = img.rgba.clone();
     for px in rgba.chunks_exact_mut(4) {
         px[3] = ((px[3] as u32 * c.a as u32) / 255) as u8;
@@ -199,15 +225,15 @@ fn tint(img: &Image, c: crate::css::Color) -> Rc<Image> {
         px[1] = c.g;
         px[2] = c.b;
     }
-    Rc::new(Image { w: img.w, h: img.h, rgba })
+    Arc::new(Image { w: img.w, h: img.h, rgba })
 }
 
-fn decode_image(bytes: &[u8]) -> Option<Rc<Image>> {
+fn decode_image(bytes: &[u8]) -> Option<Arc<Image>> {
     if looks_like_svg(bytes) {
         return decode_svg(bytes);
     }
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    Some(Rc::new(Image { w: img.width(), h: img.height(), rgba: img.into_raw() }))
+    Some(Arc::new(Image { w: img.width(), h: img.height(), rgba: img.into_raw() }))
 }
 
 fn collect_sheets(dom: &Dom, base: &Url, vp: (f32, f32), log: &mut Vec<String>) -> Vec<Stylesheet> {
@@ -458,9 +484,9 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
 
     // images
     let mut res = Resources::default();
-    let mut cache: HashMap<String, Option<Rc<Image>>> = HashMap::new();
+    let mut cache: HashMap<String, Option<Arc<Image>>> = HashMap::new();
     let mut fetched = 0;
-    let mut get = |src: &str, log: &mut Vec<String>| -> Option<Rc<Image>> {
+    let mut get = |src: &str, log: &mut Vec<String>| -> Option<Arc<Image>> {
         let u = base.join(src).ok()?;
         if let Some(c) = cache.get(u.as_str()) {
             return c.clone();
@@ -511,7 +537,9 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
     let (w, h) = match &root {
         Some(r) => {
             let dh = paint::document_height(r).ceil().max(1.0);
-            (opts.width, if opts.full_page { (dh as u32).max(opts.height).min(16384) } else { opts.height })
+            // A windowed page has no bitmap limit; a single full bitmap stops at 16384 rows.
+            let cap = if opts.windowed { MAX_WINDOWED_HEIGHT } else { 16384 };
+            (opts.width, if opts.full_page { (dh as u32).max(opts.height).min(cap) } else { opts.height })
         }
         None => (opts.width, opts.height),
     };
@@ -519,16 +547,18 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         (Some(r), true) => crate::inspect::dump_layout(&dom, r),
         _ => String::new(),
     };
-    let canvas = match &root {
-        Some(r) => paint::paint(r, fonts, bg, w, h),
-        None => Canvas::new(w, h, bg),
+    let list = root.as_ref().map(|r| paint::DisplayList::new(r, fonts, bg));
+    let first = if opts.windowed { h.min(opts.height.saturating_mul(WINDOW_SCREENS)) } else { h };
+    let canvas = match &list {
+        Some(l) => l.paint(fonts, w, 0, first),
+        None => Canvas::new(w, first, bg),
     };
     let (mut links, mut words, mut nodes) = (vec![], vec![], vec![]);
     if let Some(r) = &root {
         collect_hits(&dom, base, r, &mut links, &mut words);
         collect_nodes(&dom, r, &mut nodes);
     }
-    Rendered { canvas, title, log, layout_dump, dom_html, links, words, nodes, base: base.to_string(), js: None }
+    Rendered { canvas, top: 0, height: h, list: list.filter(|_| opts.windowed), title, log, layout_dump, dom_html, links, words, nodes, base: base.to_string(), js: None }
 }
 
 // ---------------------------------------------------------------------------

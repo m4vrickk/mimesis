@@ -2,6 +2,7 @@
 //! rasterizer, input handling and background page loading. Platform shells only forward input
 //! events and present the pixel buffer, so Windows, Linux and Android share this code.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -164,7 +165,8 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
 }
 
 struct PageView {
-    rendered: Rendered,
+    /// `RefCell`: painting a new band of the page happens while drawing a frame.
+    rendered: RefCell<Rendered>,
 }
 
 // ---------------------------------------------------------------------------
@@ -641,7 +643,7 @@ impl App {
 
     fn page_opts(&self, url: &str) -> RenderOptions {
         let site = self.site_for(url);
-        RenderOptions { width: self.w.max(64), height: self.viewport_h() as u32, full_page: true, dump_layout: false, dump_dom: false, zoom: self.scale * site.zoom, site_zoom: site.zoom }
+        RenderOptions { width: self.w.max(64), height: self.viewport_h() as u32, full_page: true, windowed: true, dump_layout: false, dump_dom: false, zoom: self.scale * site.zoom, site_zoom: site.zoom }
     }
 
     fn load_active(&mut self) {
@@ -740,7 +742,7 @@ impl App {
             changed = true;
             if r.after.update {
                 if let Some(l) = r.loaded {
-                    self.pages.insert(r.tab_id, PageView { rendered: l.rendered });
+                    self.pages.insert(r.tab_id, PageView { rendered: RefCell::new(l.rendered) });
                     self.touch(r.tab_id);
                     if self.find.is_some() {
                         self.refresh_find();
@@ -771,7 +773,7 @@ impl App {
                     self.addr = if loaded.url == browser::START_PAGE { String::new() } else { loaded.url.clone() };
                 }
             }
-            self.pages.insert(r.tab_id, PageView { rendered: loaded.rendered });
+            self.pages.insert(r.tab_id, PageView { rendered: RefCell::new(loaded.rendered) });
             self.touch(r.tab_id);
             if self.find.is_some() {
                 self.refresh_find();
@@ -795,7 +797,7 @@ impl App {
     // ---- scrolling & find ----
 
     fn page_height(&self) -> f32 {
-        self.pages.get(&self.browser.tab().id).map_or(0.0, |p| p.rendered.canvas.h as f32)
+        self.pages.get(&self.browser.tab().id).map_or(0.0, |p| p.rendered.borrow().height as f32)
     }
 
     fn clamp_scroll(&mut self) {
@@ -812,7 +814,7 @@ impl App {
     fn refresh_find(&mut self) {
         let id = self.browser.tab().id;
         if let (Some(f), Some(p)) = (self.find.as_mut(), self.pages.get(&id)) {
-            f.matches = browser::find_in_page(&p.rendered.words, &f.query);
+            f.matches = browser::find_in_page(&p.rendered.borrow().words, &f.query);
             f.cur = f.cur.min(f.matches.len().saturating_sub(1));
         }
     }
@@ -895,8 +897,8 @@ impl App {
         let id = self.browser.tab().id;
         let url = self.browser.tab().url().to_string();
         let Some(p) = self.pages.get(&id) else { return false };
-        let Some(js) = p.rendered.js.clone() else { return false };
-        let (base, log) = (p.rendered.base.clone(), p.rendered.log.clone());
+        let Some(js) = p.rendered.borrow().js.clone() else { return false };
+        let (base, log) = { let r = p.rendered.borrow(); (r.base.clone(), r.log.clone()) };
         self.seq += 1;
         self.pending.insert(id, self.seq);
         let opts = self.page_opts(&url);
@@ -1024,8 +1026,8 @@ impl App {
         let id = self.browser.tab().id;
         let scroll = self.browser.tab().scroll;
         let (px, py) = (x, y - self.content_top() + scroll);
-        let hit = self.pages.get(&id).and_then(|p| p.rendered.links.iter().rev().find(|l| Self::inside(l.rect, px, py)).map(|l| l.href.clone()));
-        let target = self.pages.get(&id).and_then(|p| p.rendered.node_at(px, py));
+        let hit = self.pages.get(&id).and_then(|p| p.rendered.borrow().links.iter().rev().find(|l| Self::inside(l.rect, px, py)).map(|l| l.href.clone()));
+        let target = self.pages.get(&id).and_then(|p| p.rendered.borrow().node_at(px, py).map(|n| n.clone()));
         if let Some(t) = &target {
             if t.editable {
                 self.focus = Focus::Field;
@@ -1039,7 +1041,7 @@ impl App {
             }
         }
         // Pages with scripts get the click first; a link is only followed if no handler cancels it.
-        let scripted = self.pages.get(&id).map_or(false, |p| p.rendered.js.is_some());
+        let scripted = self.pages.get(&id).map_or(false, |p| p.rendered.borrow().js.is_some());
         if let (Some(t), true, false) = (target, scripted, mods.ctrl || middle) {
             let follow = hit.clone().filter(|h| !h.starts_with("mimi:") && !(h.contains('#') && h.split('#').next() == self.browser.tab().url().split('#').next()));
             let internal = hit.clone().filter(|h| h.starts_with("mimi:"));
@@ -1449,16 +1451,19 @@ impl App {
         let tab = self.browser.tab();
         let vh = self.viewport_h();
         if let Some(p) = self.pages.get(&tab.id) {
-            let pbg = p.rendered.canvas.data.get(0..3).map(|d| Color { r: d[0], g: d[1], b: d[2], a: 255 }).unwrap_or(WHITE);
+            let mut page = p.rendered.borrow_mut();
+            page.show(&self.fonts, tab.scroll as u32, vh as u32);
+            let pbg = page.canvas.data.get(0..3).map(|d| Color { r: d[0], g: d[1], b: d[2], a: 255 }).unwrap_or(WHITE);
+            let pbg = page.list.as_ref().map_or(pbg, |l| l.bg);
             // only paint the background where the page canvas does not reach (short pages / overscroll)
-            let covered = (p.rendered.canvas.h as f32 - tab.scroll).clamp(0.0, vh);
-            if covered < vh || p.rendered.canvas.w != self.w {
+            let covered = (page.height as f32 - tab.scroll).clamp(0.0, vh);
+            if covered < vh || page.canvas.w != self.w {
                 c.fill_rect(Rect { x: 0.0, y: top + covered, w: self.w as f32, h: vh - covered }, pbg, None, 1.0);
-                if p.rendered.canvas.w != self.w {
+                if page.canvas.w != self.w {
                     c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: covered }, pbg, None, 1.0);
                 }
             }
-            c.blit_rows(&p.rendered.canvas, tab.scroll as i32, 0, top as i32, vh as i32);
+            c.blit_rows(&page.canvas, tab.scroll as i32 - page.top as i32, 0, top as i32, vh as i32);
             // find highlights
             if let Some(f) = &self.find {
                 let clip = Rect { x: 0.0, y: top, w: self.w as f32, h: vh };
@@ -1468,7 +1473,7 @@ impl App {
                 }
             }
             // scrollbar
-            let total = p.rendered.canvas.h as f32;
+            let total = page.height as f32;
             if total > vh + 1.0 {
                 let th = (vh * vh / total).max(28.0 * s);
                 let ty = top + (vh - th) * (tab.scroll / (total - vh));
@@ -1828,21 +1833,21 @@ document.getElementById('q').addEventListener('input',function(e){document.getEl
         std::fs::write(&path, html).unwrap();
         app.go(path.to_str().unwrap());
         app.wait_idle(8000);
-        let words = |app: &App| -> String { app.pages.get(&app.browser.tab().id).unwrap().rendered.words.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join(" ") };
+        let words = |app: &App| -> String { app.pages.get(&app.browser.tab().id).unwrap().rendered.borrow().words.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join(" ") };
         assert!(words(&app).contains("idle"), "{}", words(&app));
         let ct = app.content_top();
         let click_at = |app: &mut App, sel_y: f32| {
             app.handle(Input::Click { x: 30.0, y: ct + sel_y, mods: Mods::default(), middle: false });
             app.wait_idle(8000);
         };
-        let nodes = app.pages.get(&app.browser.tab().id).unwrap().rendered.nodes.clone();
+        let nodes = app.pages.get(&app.browser.tab().id).unwrap().rendered.borrow().nodes.clone();
         let rect_of = |tag_idx: usize| nodes.iter().filter(|n| n.editable == (tag_idx == 1)).next().unwrap().rect;
         let _ = rect_of;
         // button is the first element box with height 40
         let b = nodes.iter().filter(|n| !n.editable && n.rect.w >= 190.0 && n.rect.w < 260.0 && n.rect.h >= 30.0 && n.rect.h < 80.0).last().unwrap_or_else(|| panic!("button box in {:?}", nodes)).rect;
         click_at(&mut app, b.y + 10.0);
         assert!(words(&app).contains("clicked"), "{}", words(&app));
-        let q = app.pages.get(&app.browser.tab().id).unwrap().rendered.nodes.iter().find(|n| n.editable).expect("input box").rect;
+        let q = app.pages.get(&app.browser.tab().id).unwrap().rendered.borrow().nodes.iter().find(|n| n.editable).expect("input box").rect;
         click_at(&mut app, q.y + 5.0);
         assert!(app.wants_text());
         for ch in "hi".chars() {
@@ -1854,5 +1859,29 @@ document.getElementById('q').addEventListener('input',function(e){document.getEl
         app.wait_idle(8000);
         assert!(words(&app).contains("typed:h") && !words(&app).contains("typed:hi"), "{}", words(&app));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Pixel in the middle of the page area after scrolling to the very end.
+    fn bottom_pixel(css: &str) -> (u8, u8, u8) {
+        let (mut app, dir) = temp_app(&format!("tall{}", css.len()));
+        let file = dir.join("tall.html");
+        std::fs::write(&file, format!("<!doctype html><style>{css} body{{margin:0}} div{{height:20000px;background:#00f}} p{{margin:0;height:2000px;background:#f00}}</style><body><div></div><p></p></body>")).unwrap();
+        app.go(file.to_str().unwrap());
+        app.wait_idle(20000);
+        app.handle(Input::Wheel { dy: 1e9 });
+        let c = app.render();
+        let o = (c.h as usize / 2 * c.w as usize + 100) * 4;
+        (c.data[o], c.data[o + 1], c.data[o + 2])
+    }
+
+    #[test]
+    fn very_long_pages_scroll_to_the_end() {
+        assert_eq!(bottom_pixel(""), (255, 0, 0));
+    }
+
+    #[test]
+    fn overflow_on_screen_high_body_does_not_clip_the_page() {
+        assert_eq!(bottom_pixel("html,body{height:100%} body{overflow-x:hidden}"), (255, 0, 0));
+        assert_eq!(bottom_pixel("html{height:100%;overflow:auto} body{height:100%}"), (255, 0, 0));
     }
 }

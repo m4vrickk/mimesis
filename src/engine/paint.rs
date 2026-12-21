@@ -1,5 +1,6 @@
 //! Display list construction and software rasterization.
 
+use std::sync::Arc;
 use std::rc::Rc;
 
 use crate::css::Color;
@@ -296,9 +297,9 @@ fn with_opacity(mut c: Color, o: f32) -> Color {
 enum Kind {
     Rect { rect: Rect, color: Color, radius: f32 },
     Border { rect: Rect, widths: [f32; 4], colors: [Color; 4], radius: f32 },
-    Text { x: f32, baseline: f32, width: f32, run: Rc<ShapedRun>, px: f32, style: Rc<ComputedStyle> },
-    Image { rect: Rect, img: Rc<Image> },
-    Tiled { rect: Rect, img: Rc<Image> },
+    Text { x: f32, baseline: f32, width: f32, run: Arc<ShapedRun>, px: f32, color: Color, underline: bool, line_through: bool },
+    Image { rect: Rect, img: Arc<Image> },
+    Tiled { rect: Rect, img: Arc<Image> },
 }
 
 struct Item {
@@ -315,7 +316,7 @@ struct Builder<'a> {
 }
 
 /// Rasterise a linear gradient for a `w` x `h` box (capped so huge boxes stay cheap).
-fn gradient_image(g: &crate::style::Gradient, w: f32, h: f32) -> Option<Rc<Image>> {
+fn gradient_image(g: &crate::style::Gradient, w: f32, h: f32) -> Option<Arc<Image>> {
     use crate::style::GradDir;
     let scale = (1024.0f32 / w.max(h)).min(1.0);
     let (iw, ih) = (((w * scale).ceil() as u32).max(1), ((h * scale).ceil() as u32).max(1));
@@ -383,7 +384,7 @@ fn gradient_image(g: &crate::style::Gradient, w: f32, h: f32) -> Option<Rc<Image
             }
         }
     }
-    Some(Rc::new(Image { w: iw, h: ih, rgba }))
+    Some(Arc::new(Image { w: iw, h: ih, rgba }))
 }
 
 fn intersect(a: Option<Rect>, b: Rect) -> Rect {
@@ -410,7 +411,7 @@ impl<'a> Builder<'a> {
         r.resolve(b.border_rect.w.min(b.border_rect.h)).unwrap_or(0.0)
     }
 
-    fn emit(&mut self, b: &LayoutBox, z: i32, clip: Option<Rect>, opacity: f32) {
+    fn emit(&mut self, b: &LayoutBox, depth: u32, z: i32, clip: Option<Rect>, opacity: f32) {
         let s = &b.style;
         let opacity = opacity * s.opacity;
         let mut z = z;
@@ -477,10 +478,11 @@ impl<'a> Builder<'a> {
             }
         }
 
-        let child_clip = if s.clip_overflow { Some(intersect(clip, b.padding_rect())) } else { clip };
+        // `html` and `body` overflow belongs to the viewport, which already scrolls the whole page.
+        let child_clip = if s.clip_overflow && depth >= 2 { Some(intersect(clip, b.padding_rect())) } else { clip };
 
         for c in &b.children {
-            self.emit(c, z, child_clip, opacity);
+            self.emit(c, depth + 1, z, child_clip, opacity);
         }
 
         if visible {
@@ -506,10 +508,10 @@ impl<'a> Builder<'a> {
                 match f {
                     Frag::Text(t) => {
                         if t.style.visible && !t.text.trim().is_empty() || (t.style.visible && (t.style.underline || t.style.line_through)) {
-                            self.push(z, child_clip, opacity * t.style.opacity, Kind::Text { x: t.x, baseline: t.baseline, width: t.width, run: t.run.clone(), px: t.px, style: t.style.clone() });
+                            self.push(z, child_clip, opacity * t.style.opacity, Kind::Text { x: t.x, baseline: t.baseline, width: t.width, run: t.run.clone(), px: t.px, color: t.style.color, underline: t.style.underline, line_through: t.style.line_through });
                         }
                     }
-                    Frag::Atomic(ab) => self.emit(ab, z, child_clip, opacity),
+                    Frag::Atomic(ab) => self.emit(ab, depth + 1, z, child_clip, opacity),
                 }
             }
         }
@@ -520,7 +522,7 @@ impl<'a> Builder<'a> {
             }
         }
         for c in &b.abs_children {
-            self.emit(c, z, child_clip, opacity);
+            self.emit(c, depth + 1, z, child_clip, opacity);
         }
     }
 
@@ -550,7 +552,7 @@ impl<'a> Builder<'a> {
                 let font = self.fonts.pick(&b.style.font_family, b.style.font_weight, b.style.italic);
                 let run = self.fonts.shape(font, &format!("{}.", m.number), px, 0.0);
                 let w = run.width;
-                self.push(z, clip, opacity, Kind::Text { x: left - w - px * 0.3, baseline, width: w, run, px, style: b.style.clone() });
+                self.push(z, clip, opacity, Kind::Text { x: left - w - px * 0.3, baseline, width: w, run, px, color: b.style.color, underline: b.style.underline, line_through: b.style.line_through });
             }
             ListStyle::None => {}
         }
@@ -585,18 +587,48 @@ pub fn document_height(root: &LayoutBox) -> f32 {
     h
 }
 
-pub fn paint(root: &LayoutBox, fonts: &FontSystem, bg: Color, width: u32, height: u32) -> Canvas {
-    let mut builder = Builder { fonts, items: vec![], seq: 0 };
-    builder.emit(root, 0, None, 1.0);
-    let mut items = builder.items;
-    items.sort_by_key(|i| i.key);
-    let mut canvas = Canvas::new(width, height, bg);
-    for it in items {
-        let clip = it.clip;
+impl Kind {
+    /// The range of page rows this item can touch (with a margin for glyph overhang).
+    fn rows(&self) -> (f32, f32) {
+        match self {
+            Kind::Rect { rect, .. } | Kind::Border { rect, .. } | Kind::Image { rect, .. } => (rect.y - 2.0, rect.bottom() + 2.0),
+            Kind::Tiled { rect, img } => (rect.y - 2.0, rect.bottom() + img.h as f32),
+            Kind::Text { baseline, px, .. } => (baseline - 2.0 * px, baseline + px),
+        }
+    }
+}
+
+/// Everything needed to paint any part of a laid-out page, without keeping a bitmap of all of it.
+pub struct DisplayList {
+    items: Vec<Item>,
+    pub bg: Color,
+}
+
+impl DisplayList {
+    pub fn new(root: &LayoutBox, fonts: &FontSystem, bg: Color) -> DisplayList {
+        let mut builder = Builder { fonts, items: vec![], seq: 0 };
+        builder.emit(root, 0, 0, None, 1.0);
+        let mut items = builder.items;
+        items.sort_by_key(|i| i.key);
+        DisplayList { items, bg }
+    }
+
+    /// Paint `height` rows of the page starting at row `top`.
+    pub fn paint(&self, fonts: &FontSystem, width: u32, top: u32, height: u32) -> Canvas {
+        let top = top as f32;
+        let mut canvas = Canvas::new(width, height, self.bg);
+    for it in &self.items {
+        let (lo, hi) = it.kind.rows();
+        if hi < top || lo > top + height as f32 {
+            continue;
+        }
+        let up = |r: Rect| Rect { y: r.y - top, ..r };
+        let clip = it.clip.map(up);
         let o = it.opacity;
         match it.kind {
-            Kind::Rect { rect, color, radius } => canvas.fill_rrect(rect, radius, color, clip, o),
+            Kind::Rect { rect, color, radius } => canvas.fill_rrect(up(rect), radius, color, clip, o),
             Kind::Border { rect, widths, colors, radius } => {
+                let rect = up(rect);
                 let uniform = widths.iter().all(|&w| (w - widths[0]).abs() < 0.01) && colors.iter().all(|&c| c == colors[0]);
                 if radius > 0.5 && uniform {
                     canvas.stroke_rrect(rect, radius, widths, colors[0], clip, o);
@@ -608,8 +640,9 @@ pub fn paint(root: &LayoutBox, fonts: &FontSystem, bg: Color, width: u32, height
                     canvas.fill_rect(Rect { x: r.right() - widths[1], y: r.y + widths[0], w: widths[1], h: r.h - widths[0] - widths[2] }, colors[1], clip, o);
                 }
             }
-            Kind::Text { x, baseline, width: tw, run, px, style } => {
-                let color = with_opacity(style.color, o);
+            Kind::Text { x, baseline, width: tw, ref run, px, color: ink, underline, line_through } => {
+                let baseline = baseline - top;
+                let color = with_opacity(ink, o);
                 for g in &run.glyphs {
                     let bmp = fonts.rasterize(run.font, g.id, px);
                     let (m, cov) = (&bmp.0, &bmp.1);
@@ -635,15 +668,16 @@ pub fn paint(root: &LayoutBox, fonts: &FontSystem, bg: Color, width: u32, height
                     }
                 }
                 let thick = (px / 16.0).max(1.0);
-                if style.underline {
-                    canvas.fill_rect(Rect { x, y: baseline + px * 0.12, w: tw, h: thick }, style.color, clip, o);
+                if underline {
+                    canvas.fill_rect(Rect { x, y: baseline + px * 0.12, w: tw, h: thick }, ink, clip, o);
                 }
-                if style.line_through {
-                    canvas.fill_rect(Rect { x, y: baseline - px * 0.3, w: tw, h: thick }, style.color, clip, o);
+                if line_through {
+                    canvas.fill_rect(Rect { x, y: baseline - px * 0.3, w: tw, h: thick }, ink, clip, o);
                 }
             }
-            Kind::Image { rect, img } => canvas.draw_image(rect, &img, clip, o),
-            Kind::Tiled { rect, img } => {
+            Kind::Image { rect, ref img } => canvas.draw_image(up(rect), img, clip, o),
+            Kind::Tiled { rect, ref img } => {
+                let rect = up(rect);
                 let (iw, ih) = (img.w as f32, img.h as f32);
                 if iw < 1.0 || ih < 1.0 {
                     continue;
@@ -652,11 +686,12 @@ pub fn paint(root: &LayoutBox, fonts: &FontSystem, bg: Color, width: u32, height
                 let ny = ((rect.h / ih).ceil() as i32).clamp(1, 64);
                 for ty in 0..ny {
                     for tx in 0..nx {
-                        canvas.draw_image(Rect { x: rect.x + tx as f32 * iw, y: rect.y + ty as f32 * ih, w: iw, h: ih }, &img, clip, o);
+                        canvas.draw_image(Rect { x: rect.x + tx as f32 * iw, y: rect.y + ty as f32 * ih, w: iw, h: ih }, img, clip, o);
                     }
                 }
             }
         }
     }
-    canvas
+        canvas
+    }
 }

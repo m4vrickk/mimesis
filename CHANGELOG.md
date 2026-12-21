@@ -11,6 +11,10 @@
 - SVG images and CSS mask icons.
 - Contributor docs, issue forms and security policy.
 
+### Fixed
+- Pages no longer stop painting after one screen when `html` or `body` sets `overflow`.
+- Long pages are no longer cut off at 16,384 pixels in the app.
+
 ### Changed
 - Lower memory use: fonts load once per process, on first use.
 - Smaller release builds (LTO, one codegen unit, stripped symbols).
