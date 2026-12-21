@@ -19,7 +19,7 @@ fn main() {
     app.go("about:version");
     app.wait_idle(30000);
     app.handle(Input::Char { c: 'd', mods: ctrl() }); // bookmark it
-    app.browser.activate(0);
+    app.handle(Input::Click { x: 100.0, y: 20.0, mods: Mods::default(), middle: false }); // first tab
     app.handle(Input::Char { c: 'f', mods: ctrl() });
     for c in "engine".chars() { app.handle(Input::Char { c, mods: Mods::default() }); }
     app.render().save_png(&format!("{}/desktop.png", out)).unwrap();

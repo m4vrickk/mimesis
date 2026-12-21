@@ -78,7 +78,7 @@ pub fn page(name: &str, fonts: Option<&FontSystem>) -> Option<String> {
             }
             wrap("Fonts", "Fonts discovered and loaded from the system.", &table(&rows))
         }
-        "about:license" => wrap("License", "", &format!("<pre>{}</pre>", esc(include_str!("../LICENSE")))),
+        "about:license" => wrap("License", "", &format!("<pre>{}</pre>", esc(include_str!("../../LICENSE")))),
         "about:credits" => wrap("Credits", "Open-source crates used by the engine.", &table(&[
             ("boa_engine".into(), "JavaScript engine".into()),
             ("rustybuzz".into(), "Text shaping".into()),
