@@ -12,5 +12,7 @@
 - Contributor docs, issue forms and security policy.
 
 ### Changed
+- Lower memory use: fonts load once per process, on first use.
+- Smaller release builds (LTO, one codegen unit, stripped symbols).
 - Source grouped into `engine/`, `js/`, `app/` and `platform/`.
 - Minimum Rust version declared as 1.91.

@@ -1,9 +1,14 @@
 //! Font discovery, text shaping (rustybuzz) and glyph rasterization (fontdue).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
+
+/// Bound on each cache; a full cache is emptied and refills with what is on screen.
+const SHAPE_CACHE_MAX: usize = 8192;
+const RASTER_CACHE_MAX: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Glyph {
@@ -20,11 +25,33 @@ pub struct ShapedRun {
     pub width: f32,
 }
 
-pub struct Font {
-    pub name: String,
-    face: rustybuzz::Face<'static>,
+/// A parsed face. Loaded once per process and shared by every `FontSystem`.
+struct Face {
+    shaper: rustybuzz::Face<'static>,
     raster: fontdue::Font,
     units_per_em: f32,
+}
+
+fn load_face(path: &Path) -> Result<&'static Face, String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static Face>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&f) = cache.get(path) {
+        return Ok(f);
+    }
+    let data: &'static [u8] = Box::leak(std::fs::read(path).map_err(|e| e.to_string())?.into_boxed_slice());
+    let shaper = rustybuzz::Face::from_slice(data, 0).ok_or("bad font")?;
+    let raster = fontdue::Font::from_bytes(data, fontdue::FontSettings::default())?;
+    let units_per_em = shaper.units_per_em() as f32;
+    let face: &'static Face = Box::leak(Box::new(Face { shaper, raster, units_per_em }));
+    cache.insert(path.to_path_buf(), face);
+    Ok(face)
+}
+
+pub struct Font {
+    pub name: String,
+    path: PathBuf,
+    /// Filled on first use, so unused styles cost nothing.
+    face: OnceCell<Option<&'static Face>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -39,6 +66,7 @@ pub struct FontSystem {
     /// (kind, bold, italic) -> font index
     table: HashMap<(Kind, bool, bool), usize>,
     fallback: Option<usize>,
+    default: usize,
     shape_cache: RefCell<HashMap<(usize, u32, u32, String), Rc<ShapedRun>>>,
     raster_cache: RefCell<HashMap<(usize, u16, u32), Rc<(fontdue::Metrics, Vec<u8>)>>>,
 }
@@ -107,59 +135,46 @@ impl FontSystem {
             fonts: vec![],
             table: HashMap::new(),
             fallback: None,
+            default: 0,
             shape_cache: RefCell::new(HashMap::new()),
             raster_cache: RefCell::new(HashMap::new()),
         };
         let mut loaded: HashMap<PathBuf, usize> = HashMap::new();
         for (kind, bold, italic, names) in CANDIDATES {
-            for n in *names {
-                if let Some(path) = files.get(&n.to_ascii_lowercase()) {
-                    let idx = match loaded.get(path) {
-                        Some(&i) => i,
-                        None => match fs.load_file(path) {
-                            Ok(i) => {
-                                loaded.insert(path.clone(), i);
-                                i
-                            }
-                            Err(_) => continue,
-                        },
-                    };
-                    fs.table.insert((*kind, *bold, *italic), idx);
-                    break;
-                }
+            if let Some(path) = names.iter().find_map(|n| files.get(&n.to_ascii_lowercase())) {
+                let idx = *loaded.entry(path.clone()).or_insert_with(|| fs.add(path));
+                fs.table.insert((*kind, *bold, *italic), idx);
             }
         }
-        if fs.fonts.is_empty() {
-            // last resort: any font at all
-            if let Some(path) = files.values().next() {
-                let i = fs.load_file(path)?;
-                fs.table.insert((Kind::Sans, false, false), i);
-            }
-        }
-        if fs.fonts.is_empty() {
+        // The default face must work: it stands in for any face that fails to load.
+        let preferred = fs.table.get(&(Kind::Sans, false, false)).map(|&i| fs.fonts[i].path.clone());
+        let base = preferred.iter().chain(files.values()).find(|p| load_face(p).is_ok()).cloned();
+        let Some(base) = base else {
             return Err("no usable fonts found; set EMBER_FONT_DIR to a directory containing .ttf files".into());
-        }
+        };
+        let idx = *loaded.entry(base.clone()).or_insert_with(|| fs.add(&base));
+        fs.table.insert((Kind::Sans, false, false), idx);
+        fs.default = idx;
         // Wide-coverage fallback for missing glyphs.
         fs.fallback = ["dejavusans.ttf", "notosans-regular.ttf", "notosanssymbols-regular.ttf", "seguisym.ttf", "segoeui.ttf", "roboto-regular.ttf"]
             .iter()
             .find_map(|n| files.get(*n))
-            .and_then(|p| loaded.get(p).copied().or_else(|| fs.load_file(p).ok()));
+            .map(|p| *loaded.entry(p.clone()).or_insert_with(|| fs.add(p)));
         Ok(fs)
     }
 
-    fn load_file(&mut self, path: &Path) -> Result<usize, String> {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let data: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-        let face = rustybuzz::Face::from_slice(data, 0).ok_or("bad font")?;
-        let raster = fontdue::Font::from_bytes(data, fontdue::FontSettings::default()).map_err(|e| e.to_string())?;
-        let upem = face.units_per_em() as f32;
-        self.fonts.push(Font {
-            name: path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string(),
-            face,
-            raster,
-            units_per_em: upem,
-        });
-        Ok(self.fonts.len() - 1)
+    fn add(&mut self, path: &Path) -> usize {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+        self.fonts.push(Font { name, path: path.to_path_buf(), face: OnceCell::new() });
+        self.fonts.len() - 1
+    }
+
+    fn face(&self, idx: usize) -> &'static Face {
+        let f = &self.fonts[idx];
+        match *f.face.get_or_init(|| load_face(&f.path).ok()) {
+            Some(face) => face,
+            None => self.face(self.default),
+        }
     }
 
     pub fn font_names(&self) -> Vec<String> {
@@ -194,7 +209,7 @@ impl FontSystem {
 
     /// (ascent, descent (positive), line_gap) in pixels.
     pub fn metrics(&self, font: usize, px: f32) -> (f32, f32, f32) {
-        match self.fonts[font].raster.horizontal_line_metrics(px) {
+        match self.face(font).raster.horizontal_line_metrics(px) {
             Some(m) => (m.ascent, -m.descent, m.line_gap),
             None => (px * 0.9, px * 0.2, 0.0),
         }
@@ -215,16 +230,20 @@ impl FontSystem {
             }
         }
         let rc = Rc::new(run);
-        self.shape_cache.borrow_mut().insert(key, rc.clone());
+        let mut cache = self.shape_cache.borrow_mut();
+        if cache.len() >= SHAPE_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, rc.clone());
         rc
     }
 
     fn shape_uncached(&self, font: usize, text: &str, px: f32, letter_spacing: f32) -> ShapedRun {
-        let f = &self.fonts[font];
+        let f = self.face(font);
         let mut buf = rustybuzz::UnicodeBuffer::new();
         buf.push_str(text);
         buf.guess_segment_properties();
-        let out = rustybuzz::shape(&f.face, &[], buf);
+        let out = rustybuzz::shape(&f.shaper, &[], buf);
         let scale = px / f.units_per_em;
         let mut x = 0.0;
         let mut glyphs = Vec::with_capacity(out.len());
@@ -244,8 +263,12 @@ impl FontSystem {
         if let Some(r) = self.raster_cache.borrow().get(&key) {
             return r.clone();
         }
-        let r = Rc::new(self.fonts[font].raster.rasterize_indexed(glyph, px));
-        self.raster_cache.borrow_mut().insert(key, r.clone());
+        let r = Rc::new(self.face(font).raster.rasterize_indexed(glyph, px));
+        let mut cache = self.raster_cache.borrow_mut();
+        if cache.len() >= RASTER_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, r.clone());
         r
     }
 }

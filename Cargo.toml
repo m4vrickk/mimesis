@@ -41,3 +41,8 @@ required-features = ["desktop"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["game-activity"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
