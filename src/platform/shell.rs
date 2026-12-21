@@ -142,7 +142,11 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
                         MouseScrollDelta::LineDelta(_, y) => -y * 60.0 * window.scale_factor() as f32,
                         MouseScrollDelta::PixelDelta(p) => -p.y as f32,
                     };
-                    app.handle(Input::Wheel { dy });
+                    if mods_of(mods).ctrl {
+                        app.zoom_step(if dy < 0.0 { 1 } else { -1 });
+                    } else {
+                        app.handle(Input::Wheel { dy });
+                    }
                     window.request_redraw();
                 }
                 WindowEvent::Touch(t) => {

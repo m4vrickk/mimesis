@@ -109,6 +109,8 @@ struct Request {
     opts: RenderOptions,
     reader: bool,
     user_agent: Option<String>,
+    /// Relayout only: reuse what was already downloaded.
+    cached: bool,
 }
 
 struct Response {
@@ -129,6 +131,7 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
                 Some(ua) => crate::net::set_user_agent(ua),
                 None => crate::net::clear_user_agent(),
             }
+            crate::net::set_prefer_cache(req.cached);
             let (loaded, after) = match req.source {
                 Source::Target(t) => (Some(page::load_target(&t, &fonts, req.opts, req.reader)), After::default()),
                 Source::Html { html, url } => (Some(page::load_html(&html, &url, &fonts, req.opts)), After::default()),
@@ -167,6 +170,8 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
 struct PageView {
     /// `RefCell`: painting a new band of the page happens while drawing a frame.
     rendered: RefCell<Rendered>,
+    /// Site zoom this was laid out at.
+    zoom: f32,
 }
 
 // ---------------------------------------------------------------------------
@@ -202,7 +207,37 @@ enum Focus {
     Field,
 }
 
-const MENU_ITEMS: &[&str] = &["New tab", "Reopen closed tab", "Bookmarks", "History", "Session and closed tabs", "Find in page", "Reader mode", "Zoom in", "Zoom out", "Close duplicate tabs", "Settings", "About Mimi"];
+/// Chrome's zoom levels.
+const ZOOM_LEVELS: &[f32] = &[0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+#[derive(Clone, Copy)]
+enum Row {
+    /// Back, forward, bookmark, reload.
+    Nav,
+    Sep,
+    Zoom,
+    /// Label and desktop shortcut hint.
+    Item(&'static str, &'static str),
+}
+
+const MENU: &[Row] = &[
+    Row::Nav,
+    Row::Sep,
+    Row::Item("New tab", "Ctrl+T"),
+    Row::Item("Reopen closed tab", "Ctrl+Shift+T"),
+    Row::Item("Close duplicate tabs", ""),
+    Row::Sep,
+    Row::Item("History", "Ctrl+H"),
+    Row::Item("Bookmarks", "Ctrl+B"),
+    Row::Item("Session and closed tabs", ""),
+    Row::Sep,
+    Row::Zoom,
+    Row::Item("Find in page", "Ctrl+F"),
+    Row::Item("Reader mode", ""),
+    Row::Sep,
+    Row::Item("Settings", ""),
+    Row::Item("About Mimi", ""),
+];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kk {
@@ -239,6 +274,11 @@ pub struct App {
     menu_open: bool,
     tabs_open: bool,
     tabs_scroll: f32,
+    /// Scale and focus point applied to the old picture while a zoom is in progress.
+    preview: Option<(f32, f32, f32)>,
+    pinch_target: Option<f32>,
+    /// Tab and height on screen to hold still when its relayout arrives.
+    zoom_anchor: Option<(u64, f32)>,
     /// System bars (device px): status bar on top, navigation bar at the bottom.
     inset_top: f32,
     inset_bottom: f32,
@@ -267,7 +307,7 @@ impl App {
         let (resp_tx, resp_rx) = channel();
         spawn_worker(req_rx, resp_tx);
         let fonts = FontSystem::load_system().expect("no fonts available");
-        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, field: None, field_text: String::new(), native_ime: false, anim_t0: std::time::Instant::now(), focus_epoch: 0, focus_sig: (0, None, 0), last_size_requested: (0, 0) };
+        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, preview: None, pinch_target: None, zoom_anchor: None, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, field: None, field_text: String::new(), native_ime: false, anim_t0: std::time::Instant::now(), focus_epoch: 0, focus_sig: (0, None, 0), last_size_requested: (0, 0) };
         app.load_active();
         app
     }
@@ -288,6 +328,24 @@ impl App {
     }
 
     /// `https://www.example.com/a/b?q=1` -> `example.com/a/b`; anything else unchanged.
+    /// Nearest-neighbour zoom of the visible page around a point, for instant zoom feedback.
+    fn blit_scaled(c: &mut Canvas, src: &Canvas, area: Rect, src_top: f32, (k, ax, ay): (f32, f32, f32), bg: Color) {
+        let fill = [bg.r, bg.g, bg.b, 255];
+        let cols: Vec<i64> = (0..c.w).map(|x| (ax + (x as f32 - ax) / k).floor() as i64).collect();
+        for y in 0..(area.h as u32).min(c.h.saturating_sub(area.y as u32)) {
+            let sy = (src_top + ay + (y as f32 - ay) / k).floor() as i64;
+            let row = (y + area.y as u32) as usize * c.w as usize;
+            for (x, &sx) in cols.iter().enumerate() {
+                let d = (row + x) * 4;
+                if sx >= 0 && sx < src.w as i64 && sy >= 0 && sy < src.h as i64 {
+                    let o = (sy as usize * src.w as usize + sx as usize) * 4;
+                    c.data[d..d + 4].copy_from_slice(&src.data[o..o + 4]);
+                } else {
+                    c.data[d..d + 4].copy_from_slice(&fill);
+                }
+            }
+        }
+    }
     fn friendly_addr(url: &str) -> String {
         let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return url.to_string() };
         let rest = rest.strip_prefix("www.").unwrap_or(rest);
@@ -445,15 +503,6 @@ impl App {
     fn bar_h(&self) -> f32 {
         if self.mobile() { 60.0 * self.s() } else { 46.0 * self.s() }
     }
-    fn menu_list(&self) -> Vec<&'static str> {
-        if self.mobile() {
-            let mut v = vec!["Back", "Forward", "Reload", "Bookmark this page"];
-            v.extend_from_slice(MENU_ITEMS);
-            v
-        } else {
-            MENU_ITEMS.to_vec()
-        }
-    }
     fn item_h(&self) -> f32 {
         if self.mobile() { 42.0 * self.s() } else { 34.0 * self.s() }
     }
@@ -530,15 +579,39 @@ impl App {
         }
         Rect { x: self.w as f32 - 8.0 * s - 34.0 * s, y: self.tab_h() + 5.0 * s, w: 34.0 * s, h: 34.0 * s }
     }
+    fn row_h(&self, row: Row) -> f32 {
+        match row {
+            Row::Sep => 9.0 * self.s(),
+            Row::Nav => 48.0 * self.s(),
+            _ => self.item_h(),
+        }
+    }
     fn menu_rect(&self) -> Rect {
         let s = self.s();
-        let w = if self.mobile() { (260.0 * s).min(self.w as f32 - 16.0 * s) } else { 240.0 * s };
-        Rect { x: (self.w as f32 - w - 8.0 * s).max(0.0), y: self.tab_h() + self.bar_h() - 2.0 * s, w, h: self.menu_list().len() as f32 * self.item_h() + 12.0 * s }
+        let w = (280.0 * s).min(self.w as f32 - 16.0 * s);
+        let h = MENU.iter().map(|&r| self.row_h(r)).sum::<f32>() + 12.0 * s;
+        Rect { x: (self.w as f32 - w - 8.0 * s).max(0.0), y: self.tab_h() + self.bar_h() - 2.0 * s, w, h }
     }
-    fn menu_item_rect(&self, i: usize) -> Rect {
+    fn menu_row_rect(&self, i: usize) -> Rect {
         let m = self.menu_rect();
+        let y = m.y + 6.0 * self.s() + MENU[..i].iter().map(|&r| self.row_h(r)).sum::<f32>();
+        Rect { x: m.x, y, w: m.w, h: self.row_h(MENU[i]) }
+    }
+    fn nav_rect(&self, row: Rect, i: usize) -> Rect {
+        Rect { x: row.x + row.w / 4.0 * i as f32, y: row.y, w: row.w / 4.0, h: row.h }
+    }
+    /// The minus, percentage (reset) and plus buttons of the zoom row.
+    fn zoom_rects(&self, row: Rect) -> [Rect; 3] {
         let s = self.s();
-        Rect { x: m.x, y: m.y + 6.0 * s + i as f32 * self.item_h(), w: m.w, h: self.item_h() }
+        let at = |from_right: f32, w: f32| Rect { x: row.right() - from_right * s, y: row.y, w: w * s, h: row.h };
+        [at(152.0, 44.0), at(108.0, 60.0), at(48.0, 44.0)]
+    }
+    fn zoom_chip_rect(&self) -> Option<Rect> {
+        if self.focus == Focus::Address || (self.current_zoom() - 1.0).abs() < 0.001 {
+            return None;
+        }
+        let (a, s) = (self.addr_rect(), self.s());
+        Some(Rect { x: a.right() - 56.0 * s, y: a.y + (a.h - 24.0 * s) / 2.0, w: 50.0 * s, h: 24.0 * s })
     }
     fn sugg_rect(&self, i: usize) -> Rect {
         let a = self.addr_rect();
@@ -553,7 +626,13 @@ impl App {
     // ---- loading ----
 
     fn site_for(&self, url: &str) -> browser::SiteSettings {
-        self.browser.site(&browser::host_of(url))
+        self.browser.site(&Self::site_key(url))
+    }
+
+    /// Pages without a host (files, `about:`) share one entry.
+    fn site_key(url: &str) -> String {
+        let host = browser::host_of(url);
+        if host.is_empty() { "local".to_string() } else { host }
     }
 
     fn internal_html(&self, url: &str) -> Option<String> {
@@ -647,6 +726,12 @@ impl App {
     }
 
     fn load_active(&mut self) {
+        self.preview = None;
+        self.zoom_anchor = None;
+        self.load(false);
+    }
+
+    fn load(&mut self, cached: bool) {
         let tab = self.browser.tab().clone();
         let url = tab.url().to_string();
         self.addr = if url == browser::START_PAGE { String::new() } else { url.clone() };
@@ -658,7 +743,7 @@ impl App {
             Some(html) => Source::Html { html, url: url.clone() },
             None => Source::Target(url.clone()),
         };
-        let _ = self.tx.send(Request { tab_id: tab.id, seq: self.seq, source, opts: self.page_opts(&url), reader: tab.reader || site.reader, user_agent: site.user_agent });
+        let _ = self.tx.send(Request { tab_id: tab.id, seq: self.seq, source, opts: self.page_opts(&url), reader: tab.reader || site.reader, user_agent: site.user_agent, cached });
         self.last_size_requested = (self.w, self.h);
     }
 
@@ -742,7 +827,8 @@ impl App {
             changed = true;
             if r.after.update {
                 if let Some(l) = r.loaded {
-                    self.pages.insert(r.tab_id, PageView { rendered: RefCell::new(l.rendered) });
+                    let zoom = self.site_for(&l.url).zoom;
+                    self.pages.insert(r.tab_id, PageView { rendered: RefCell::new(l.rendered), zoom });
                     self.touch(r.tab_id);
                     if self.find.is_some() {
                         self.refresh_find();
@@ -773,7 +859,9 @@ impl App {
                     self.addr = if loaded.url == browser::START_PAGE { String::new() } else { loaded.url.clone() };
                 }
             }
-            self.pages.insert(r.tab_id, PageView { rendered: RefCell::new(loaded.rendered) });
+            self.apply_zoom_anchor(r.tab_id, loaded.rendered.height);
+            let zoom = self.site_for(&loaded.url).zoom;
+            self.pages.insert(r.tab_id, PageView { rendered: RefCell::new(loaded.rendered), zoom });
             self.touch(r.tab_id);
             if self.find.is_some() {
                 self.refresh_find();
@@ -902,23 +990,14 @@ impl App {
         self.seq += 1;
         self.pending.insert(id, self.seq);
         let opts = self.page_opts(&url);
-        let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Event { js, kind, base, log, url, follow }, opts, reader: false, user_agent: None });
+        let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Event { js, kind, base, log, url, follow }, opts, reader: false, user_agent: None, cached: false });
         true
     }
 
     fn click(&mut self, x: f32, y: f32, mods: Mods, middle: bool) -> bool {
         // Menu popup
         if self.menu_open {
-            self.menu_open = false;
-            for i in 0..self.menu_list().len() {
-                if Self::inside(self.menu_item_rect(i), x, y) {
-                    self.menu_action(i);
-                    return true;
-                }
-            }
-            if !Self::inside(self.menu_btn_rect(), x, y) {
-                return true;
-            }
+            self.menu_click(x, y);
             return true;
         }
         // On-screen keyboard (phone layout)
@@ -998,7 +1077,9 @@ impl App {
             } else if desktop && Self::inside(self.btn(1), x, y) && self.browser.forward() {
                 self.after_tab_change_reload();
             } else if desktop && Self::inside(self.btn(2), x, y) {
-                self.load_active();
+                self.reload_or_stop();
+            } else if self.zoom_chip_rect().is_some_and(|r| Self::inside(r, x, y)) {
+                self.zoom_reset();
             } else if Self::inside(self.addr_rect(), x, y) {
                 if self.focus != Focus::Address {
                     self.addr_sel = true;
@@ -1076,75 +1157,155 @@ impl App {
         self.save();
     }
 
-    fn menu_action(&mut self, i: usize) {
-        let mut i = i;
-        if self.mobile() {
-            if i < 4 {
-                match i {
-                    0 => {
-                        if self.browser.back() {
-                            self.after_tab_change_reload();
-                        }
-                    }
-                    1 => {
-                        if self.browser.forward() {
-                            self.after_tab_change_reload();
-                        }
-                    }
-                    2 => self.load_active(),
-                    _ => {
+    fn menu_click(&mut self, x: f32, y: f32) {
+        let Some(i) = (0..MENU.len()).find(|&i| Self::inside(self.menu_row_rect(i), x, y)) else {
+            self.menu_open = false;
+            return;
+        };
+        let row = self.menu_row_rect(i);
+        match MENU[i] {
+            Row::Sep => {}
+            Row::Zoom => {
+                // the menu stays open so the level can be stepped repeatedly
+                let [minus, reset, plus] = self.zoom_rects(row);
+                if Self::inside(minus, x, y) {
+                    self.zoom_step(-1);
+                } else if Self::inside(plus, x, y) {
+                    self.zoom_step(1);
+                } else if Self::inside(reset, x, y) {
+                    self.zoom_reset();
+                }
+            }
+            Row::Nav => {
+                self.menu_open = false;
+                match (0..4).find(|&n| Self::inside(self.nav_rect(row, n), x, y)) {
+                    Some(0) if self.browser.back() => self.after_tab_change_reload(),
+                    Some(1) if self.browser.forward() => self.after_tab_change_reload(),
+                    Some(2) => {
                         let (u, t) = (self.browser.tab().url().to_string(), self.browser.tab().title.clone());
                         self.browser.toggle_bookmark(&u, &t);
                         self.save();
                     }
+                    Some(3) => self.reload_or_stop(),
+                    _ => {}
                 }
-                return;
             }
-            i -= 4;
+            Row::Item(name, _) => {
+                self.menu_open = false;
+                self.menu_action(name);
+            }
         }
-        match i {
-            0 => {
+    }
+
+    fn menu_action(&mut self, name: &str) {
+        match name {
+            "New tab" => {
                 self.browser.new_tab(None);
                 self.after_tab_change();
             }
-            1 => {
+            "Reopen closed tab" => {
                 if self.browser.reopen_closed() {
                     self.after_tab_change();
                 }
             }
-            2 => self.go("about:bookmarks"),
-            3 => self.go("about:history"),
-            4 => self.go("about:sessionrestore"),
-            5 => self.open_find(),
-            6 => {
+            "Close duplicate tabs" => {
+                self.browser.close_duplicates();
+                self.after_tab_change();
+            }
+            "History" => self.go("about:history"),
+            "Bookmarks" => self.go("about:bookmarks"),
+            "Session and closed tabs" => self.go("about:sessionrestore"),
+            "Find in page" => self.open_find(),
+            "Reader mode" => {
                 let r = !self.browser.tab().reader;
                 self.browser.tab_mut().reader = r;
                 self.load_active();
             }
-            7 => self.zoom_step(1.25),
-            8 => self.zoom_step(0.8),
-            9 => {
-                self.browser.close_duplicates();
-                self.after_tab_change();
-            }
-            10 => self.go("about:config"),
-            11 => self.go("about:version"),
+            "Settings" => self.go("about:config"),
+            "About Mimi" => self.go("about:version"),
             _ => {}
         }
     }
 
-    /// Zoom the current site (pinch gesture, menu, keyboard).
-    pub fn zoom_by(&mut self, f: f32) {
-        self.zoom_step(f);
+    fn loading(&self) -> bool {
+        self.pending.contains_key(&self.browser.tab().id)
     }
 
-    fn zoom_step(&mut self, f: f32) {
-        let host = browser::host_of(self.browser.tab().url());
-        let host = if host.is_empty() { "local".to_string() } else { host };
-        let s = self.browser.site_mut(&host);
-        s.zoom = (s.zoom * f).clamp(0.5, 3.0);
-        self.load_active();
+    fn reload_or_stop(&mut self) {
+        if self.loading() {
+            let id = self.browser.tab().id;
+            self.pending.remove(&id);
+            self.browser.tab_mut().loading = false;
+            self.preview = None;
+            self.zoom_anchor = None;
+        } else {
+            self.load_active();
+        }
+    }
+
+    // ---- zoom ----
+
+    fn current_zoom(&self) -> f32 {
+        self.site_for(self.browser.tab().url()).zoom
+    }
+
+    /// Move one level up (`dir` > 0) or down, keeping the middle of the screen in place.
+    pub fn zoom_step(&mut self, dir: i32) {
+        let z = self.current_zoom();
+        let next = if dir > 0 { ZOOM_LEVELS.iter().find(|&&l| l > z + 0.001) } else { ZOOM_LEVELS.iter().rev().find(|&&l| l < z - 0.001) };
+        if let Some(&next) = next {
+            self.set_zoom(next, self.w as f32 / 2.0, self.viewport_h() / 2.0);
+        }
+    }
+
+    pub fn zoom_reset(&mut self) {
+        self.set_zoom(1.0, self.w as f32 / 2.0, self.viewport_h() / 2.0);
+    }
+
+    /// Follow a pinch: `ratio` of the finger distance to where it started, around (`x`, `y`).
+    /// Only the picture is scaled until `pinch_end`.
+    pub fn pinch(&mut self, ratio: f32, x: f32, y: f32) {
+        let Some(shown) = self.pages.get(&self.browser.tab().id).map(|p| p.zoom) else { return };
+        let target = (self.current_zoom() * ratio).clamp(0.5, 3.0);
+        self.pinch_target = Some(target);
+        self.preview = Some((target / shown, x, (y - self.content_top()).max(0.0)));
+    }
+
+    pub fn pinch_end(&mut self) {
+        let (Some(target), Some((_, x, y))) = (self.pinch_target.take(), self.preview) else { return };
+        if (target / self.current_zoom() - 1.0).abs() > 0.03 {
+            self.set_zoom(target, x, y);
+        } else {
+            self.preview = None;
+        }
+    }
+
+    /// `ax`, `ay` is the point of the page area that should stay put.
+    fn set_zoom(&mut self, zoom: f32, ax: f32, ay: f32) {
+        let id = self.browser.tab().id;
+        let host = Self::site_key(self.browser.tab().url());
+        self.browser.site_mut(&host).zoom = zoom;
+        if let Some(shown) = self.pages.get(&id).map(|p| p.zoom) {
+            self.preview = Some((zoom / shown, ax, ay));
+            self.zoom_anchor = Some((id, ay));
+        }
+        self.load(true);
         self.save();
+    }
+
+    /// After a relayout, scroll so the anchored content is where it was.
+    fn apply_zoom_anchor(&mut self, tab_id: u64, new_height: u32) {
+        let Some((id, ay)) = self.zoom_anchor else { return };
+        if id != tab_id || id != self.browser.tab().id {
+            return;
+        }
+        self.zoom_anchor = None;
+        self.preview = None;
+        if let Some(p) = self.pages.get(&id) {
+            let old = p.rendered.borrow().height.max(1) as f32;
+            let t = self.browser.tab_mut();
+            t.scroll = ((t.scroll + ay) / old * new_height as f32 - ay).max(0.0);
+        }
     }
 
     fn open_find(&mut self) {
@@ -1329,13 +1490,9 @@ impl App {
                 }
                 'h' => self.go("about:history"),
                 'b' => self.go("about:bookmarks"),
-                '=' | '+' => self.zoom_step(1.1),
-                '-' => self.zoom_step(1.0 / 1.1),
-                '0' => {
-                    let host = browser::host_of(self.browser.tab().url());
-                    self.browser.site_mut(if host.is_empty() { "local" } else { &host }).zoom = 1.0;
-                    self.load_active();
-                }
+                '=' | '+' => self.zoom_step(1),
+                '-' => self.zoom_step(-1),
+                '0' => self.zoom_reset(),
                 _ => {}
             }
             return true;
@@ -1433,6 +1590,16 @@ impl App {
                 c.line(cx - d, cy - d, cx + d, cy + d, 1.7 * s, color);
                 c.line(cx - d, cy + d, cx + d, cy - d, 1.7 * s, color);
             }
+            "minus" => c.line(cx - 7.0 * s, cy, cx + 7.0 * s, cy, t, color),
+            "lock" => {
+                c.fill_rrect(Rect { x: cx - 5.5 * s, y: cy - 1.0 * s, w: 11.0 * s, h: 8.0 * s }, 2.0 * s, color, None, 1.0);
+                c.arc(cx, cy - 2.0 * s, 3.5 * s, std::f32::consts::PI, std::f32::consts::TAU, 1.6 * s, color);
+            }
+            "warn" => {
+                c.arc(cx, cy, 7.0 * s, 0.0, std::f32::consts::TAU, 1.6 * s, color);
+                c.line(cx, cy - 1.0 * s, cx, cy + 3.5 * s, 1.8 * s, color);
+                c.disc(cx, cy - 3.5 * s, 1.1 * s, color);
+            }
             "plus" => {
                 let d = 7.0 * s;
                 c.line(cx - d, cy, cx + d, cy, t, color);
@@ -1463,7 +1630,13 @@ impl App {
                     c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: covered }, pbg, None, 1.0);
                 }
             }
-            c.blit_rows(&page.canvas, tab.scroll as i32 - page.top as i32, 0, top as i32, vh as i32);
+            match self.preview {
+                Some((k, ax, ay)) => {
+                    let area = Rect { x: 0.0, y: top, w: self.w as f32, h: vh };
+                    Self::blit_scaled(&mut c, &page.canvas, area, tab.scroll - page.top as f32, (k, ax, ay), pbg);
+                }
+                None => c.blit_rows(&page.canvas, tab.scroll as i32 - page.top as i32, 0, top as i32, vh as i32),
+            }
             // find highlights
             if let Some(f) = &self.find {
                 let clip = Rect { x: 0.0, y: top, w: self.w as f32, h: vh };
@@ -1481,7 +1654,7 @@ impl App {
             }
         } else {
             c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: vh }, BG, None, 1.0);
-            let msg = "Loading…";
+            let msg = if self.loading() { "Loading…" } else { "Stopped" };
             let px = 16.0 * s;
             let wd = Canvas::text_width(&self.fonts, msg, px, false);
             self.label(&mut c, msg, (self.w as f32 - wd) / 2.0, top + vh / 2.0, px, MUTED, false, None);
@@ -1520,15 +1693,19 @@ impl App {
         if !mobile {
             self.icon(&mut c, self.btn(0), "back", if tab.can_back() { TEXT } else { BORDER });
             self.icon(&mut c, self.btn(1), "forward", if tab.can_forward() { TEXT } else { BORDER });
-            self.icon(&mut c, self.btn(2), "reload", TEXT);
+            self.icon(&mut c, self.btn(2), if self.loading() { "close" } else { "reload" }, TEXT);
         }
         let a = self.addr_rect();
         c.fill_rrect(a, a.h / 2.0, if self.focus == Focus::Address { FIELD_HI } else { FIELD }, None, 1.0);
-        let tx = if mobile { a.x + 50.0 * s } else { a.x + 14.0 * s };
+        let tx = if mobile { a.x + 50.0 * s } else { a.x + 36.0 * s };
+        let url = tab.url();
+        let site_icon = if self.focus == Focus::Address { "search" } else if url.starts_with("https://") { "lock" } else if url.starts_with("http://") { "warn" } else { "search" };
         if mobile {
             let chip = Rect { x: a.x + 5.0 * s, y: a.y + 5.0 * s, w: a.h - 10.0 * s, h: a.h - 10.0 * s };
             c.fill_rrect(chip, chip.h / 2.0, BG, None, 1.0);
-            self.icon(&mut c, chip, "search", TEXT);
+            self.icon(&mut c, chip, site_icon, TEXT);
+        } else {
+            self.icon(&mut c, Rect { x: a.x + 8.0 * s, y: a.y, w: 22.0 * s, h: a.h }, site_icon, MUTED);
         }
         if self.focus == Focus::Address {
             c.stroke_rrect(a, a.h / 2.0, [2.0 * s; 4], ACCENT, None, 1.0);
@@ -1539,7 +1716,15 @@ impl App {
         }
         let shown = if self.focus == Focus::Address { if self.addr_sel { self.addr.clone() } else { format!("{}|", self.addr) } } else if self.addr.is_empty() { "Search or enter address".to_string() } else { Self::friendly_addr(&self.addr) };
         let muted = self.focus != Focus::Address && self.addr.is_empty();
-        self.label(&mut c, &shown, tx, a.y + a.h / 2.0, if mobile { 16.0 * s } else { 14.0 * s }, if muted { MUTED } else { TEXT }, false, Some(a.w - (tx - a.x) - 14.0 * s));
+        let chip = self.zoom_chip_rect();
+        let chip_w = if chip.is_some() { 56.0 * s } else { 0.0 };
+        self.label(&mut c, &shown, tx, a.y + a.h / 2.0, if mobile { 16.0 * s } else { 14.0 * s }, if muted { MUTED } else { TEXT }, false, Some(a.w - (tx - a.x) - 14.0 * s - chip_w));
+        if let Some(r) = chip {
+            c.fill_rrect(r, r.h / 2.0, BG, None, 1.0);
+            let label = format!("{:.0}%", self.current_zoom() * 100.0);
+            let wd = Canvas::text_width(&self.fonts, &label, 12.0 * s, false);
+            self.label(&mut c, &label, r.x + (r.w - wd) / 2.0, r.y + r.h / 2.0, 12.0 * s, TEXT, false, None);
+        }
         let starred = self.browser.is_bookmarked(tab.url());
         if !mobile {
             self.icon(&mut c, self.star_rect(), if starred { "star_on" } else { "star" }, if starred { ACCENT } else { TEXT });
@@ -1583,20 +1768,39 @@ impl App {
         // menu
         if self.menu_open {
             let m = self.menu_rect();
-            c.fill_rrect(Rect { x: m.x - 1.0, y: m.y - 1.0, w: m.w + 2.0, h: m.h + 2.0 }, 8.0 * s, BORDER, None, 1.0);
-            c.fill_rrect(m, 8.0 * s, SURFACE, None, 1.0);
-            let off = if mobile { 4 } else { 0 };
-            for (i, name) in self.menu_list().iter().enumerate() {
-                let r = self.menu_item_rect(i);
-                let label = if i == 6 + off {
-                    format!("Reader mode: {}", if tab.reader { "on" } else { "off" })
-                } else if mobile && i == 3 {
-                    if starred { "Remove bookmark".to_string() } else { name.to_string() }
-                } else {
-                    name.to_string()
-                };
-                let dim = mobile && ((i == 0 && !tab.can_back()) || (i == 1 && !tab.can_forward()));
-                self.label(&mut c, &label, r.x + 16.0 * s, r.y + r.h / 2.0, if mobile { 16.0 * s } else { 14.0 * s }, if dim { BORDER } else { TEXT }, false, None);
+            c.fill_rrect(Rect { x: m.x - 1.0, y: m.y - 1.0, w: m.w + 2.0, h: m.h + 2.0 }, 12.0 * s, BORDER, None, 1.0);
+            c.fill_rrect(m, 12.0 * s, SURFACE, None, 1.0);
+            let px = if mobile { 16.0 * s } else { 14.0 * s };
+            for (i, &row) in MENU.iter().enumerate() {
+                let r = self.menu_row_rect(i);
+                let mid = r.y + r.h / 2.0;
+                match row {
+                    Row::Sep => c.fill_rect(Rect { x: r.x, y: mid, w: r.w, h: 1.0 }, BORDER, None, 1.0),
+                    Row::Nav => {
+                        let on = |yes: bool| if yes { TEXT } else { BORDER };
+                        self.icon(&mut c, self.nav_rect(r, 0), "back", on(tab.can_back()));
+                        self.icon(&mut c, self.nav_rect(r, 1), "forward", on(tab.can_forward()));
+                        self.icon(&mut c, self.nav_rect(r, 2), if starred { "star_on" } else { "star" }, if starred { ACCENT } else { TEXT });
+                        self.icon(&mut c, self.nav_rect(r, 3), if self.loading() { "close" } else { "reload" }, TEXT);
+                    }
+                    Row::Zoom => {
+                        self.label(&mut c, "Zoom", r.x + 16.0 * s, mid, px, TEXT, false, None);
+                        let [minus, reset, plus] = self.zoom_rects(r);
+                        self.icon(&mut c, minus, "minus", TEXT);
+                        self.icon(&mut c, plus, "plus", TEXT);
+                        let label = format!("{:.0}%", self.current_zoom() * 100.0);
+                        let wd = Canvas::text_width(&self.fonts, &label, px, false);
+                        self.label(&mut c, &label, reset.x + (reset.w - wd) / 2.0, mid, px, TEXT, false, None);
+                    }
+                    Row::Item(name, keys) => {
+                        let label = if name == "Reader mode" { format!("Reader mode: {}", if tab.reader { "on" } else { "off" }) } else { name.to_string() };
+                        self.label(&mut c, &label, r.x + 16.0 * s, mid, px, TEXT, false, None);
+                        if !mobile && !keys.is_empty() {
+                            let wd = Canvas::text_width(&self.fonts, keys, 12.0 * s, false);
+                            self.label(&mut c, keys, r.right() - 16.0 * s - wd, mid, 12.0 * s, MUTED, false, None);
+                        }
+                    }
+                }
             }
         }
 
@@ -1883,5 +2087,31 @@ document.getElementById('q').addEventListener('input',function(e){document.getEl
     fn overflow_on_screen_high_body_does_not_clip_the_page() {
         assert_eq!(bottom_pixel("html,body{height:100%} body{overflow-x:hidden}"), (255, 0, 0));
         assert_eq!(bottom_pixel("html{height:100%;overflow:auto} body{height:100%}"), (255, 0, 0));
+    }
+
+    #[test]
+    fn zoom_steps_through_levels_and_keeps_the_place() {
+        let (mut app, dir) = temp_app("zoom");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("long.html");
+        std::fs::write(&file, format!("<title>L</title><body>{}", "<p style='height:100px;margin:0'>x</p>".repeat(100))).unwrap();
+        app.go(file.to_str().unwrap());
+        app.wait_idle(20000);
+        app.handle(Input::Wheel { dy: 4000.0 });
+        let middle = |a: &App| (a.browser.tab().scroll + a.viewport_h() / 2.0) / a.page_height();
+        let before = middle(&app);
+        app.zoom_step(1);
+        app.render(); // preview of the old picture
+        app.wait_idle(20000);
+        assert_eq!(app.current_zoom(), 1.1);
+        assert!((middle(&app) - before).abs() < 0.01);
+        app.pinch(2.0, 450.0, 300.0);
+        app.pinch_end();
+        app.wait_idle(20000);
+        assert!((app.current_zoom() - 2.2).abs() < 0.01);
+        app.zoom_reset();
+        app.wait_idle(20000);
+        assert_eq!(app.current_zoom(), 1.0);
+        assert!((middle(&app) - before).abs() < 0.01);
     }
 }
