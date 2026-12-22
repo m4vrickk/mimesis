@@ -117,6 +117,7 @@ fn computed_value(s: &ComputedStyle, prop: &str) -> Option<String> {
         "background-color" => anim::format_val(Val::Color(s.background_color)),
         "width" => len(s.width),
         "height" => len(s.height),
+        "transform" => anim::format_val(Val::Transform(s.transform.unwrap_or(anim::Transform::IDENTITY))),
         "font-size" => anim::format_val(Val::Px(s.font_size)),
         "font-weight" => s.font_weight.to_string(),
         _ => return None,

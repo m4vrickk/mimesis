@@ -232,6 +232,7 @@ pub struct ComputedStyle {
     pub custom: Rc<HashMap<String, String>>,
     /// `animation-*` and `transition-*` declarations (see anim.rs)
     pub motion: crate::anim::Motion,
+    pub transform: Option<crate::anim::Transform>,
 }
 
 impl Default for ComputedStyle {
@@ -294,6 +295,7 @@ impl Default for ComputedStyle {
             order: 0,
             custom: Rc::new(HashMap::new()),
             motion: Default::default(),
+            transform: None,
         }
     }
 }
@@ -826,6 +828,10 @@ fn apply_property(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str,
     }
 
     if style.motion.apply(name, v) {
+        return;
+    }
+    if name == "transform" {
+        style.transform = crate::anim::Transform::parse(&lv);
         return;
     }
     match name {

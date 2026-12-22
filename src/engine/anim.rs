@@ -14,7 +14,85 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub const PROPS: [&str; 5] = ["opacity", "color", "background-color", "width", "height"];
+pub const PROPS: [&str; 6] = ["opacity", "color", "background-color", "width", "height", "transform"];
+
+/// Properties that change geometry; everything else only repaints.
+pub fn affects_layout(prop: &str) -> bool {
+    !matches!(prop, "opacity" | "transform" | "color" | "background-color")
+}
+
+/// 2D translate + scale about the box centre. Rotation and skew are not supported.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform {
+    pub tx: f32,
+    pub ty: f32,
+    /// translation as a fraction of the border box (`translate(50%)` = 0.5)
+    pub txp: f32,
+    pub typ: f32,
+    pub sx: f32,
+    pub sy: f32,
+}
+
+impl Transform {
+    pub const IDENTITY: Transform = Transform { tx: 0.0, ty: 0.0, txp: 0.0, typ: 0.0, sx: 1.0, sy: 1.0 };
+
+    pub fn is_identity(&self) -> bool {
+        *self == Transform::IDENTITY
+    }
+
+    /// Parse a `transform` value. `None` for `none` and for anything unsupported (rotate, matrix, ...).
+    pub fn parse(v: &str) -> Option<Transform> {
+        let v = v.trim().to_ascii_lowercase();
+        if v == "none" || v.is_empty() {
+            return None;
+        }
+        let mut t = Transform::IDENTITY;
+        let mut rest = v.as_str();
+        while !rest.trim().is_empty() {
+            let open = rest.find('(')?;
+            let close = rest.find(')')?;
+            let name = rest[..open].trim();
+            let args: Vec<&str> = rest[open + 1..close].split(',').map(str::trim).collect();
+            rest = &rest[close + 1..];
+            // (px, percent) for translate arguments
+            let len = |a: &str| -> Option<(f32, f32)> {
+                if a == "0" { Some((0.0, 0.0)) } else if let Some(p) = a.strip_suffix('%') { Some((0.0, p.trim().parse::<f32>().ok()? / 100.0)) } else { Some((a.strip_suffix("px")?.trim().parse().ok()?, 0.0)) }
+            };
+            let num = |a: &str| a.parse::<f32>().ok();
+            // M = M * F: a translation is scaled by what has been accumulated so far
+            let mut translate = |t: &mut Transform, x: (f32, f32), y: (f32, f32)| {
+                t.tx += t.sx * x.0;
+                t.txp += t.sx * x.1;
+                t.ty += t.sy * y.0;
+                t.typ += t.sy * y.1;
+            };
+            match (name, args.len()) {
+                ("translate", 1) => translate(&mut t, len(args[0])?, (0.0, 0.0)),
+                ("translate", 2) => translate(&mut t, len(args[0])?, len(args[1])?),
+                ("translatex", 1) => translate(&mut t, len(args[0])?, (0.0, 0.0)),
+                ("translatey", 1) => translate(&mut t, (0.0, 0.0), len(args[0])?),
+                ("scale", 1) => {
+                    let s = num(args[0])?;
+                    t.sx *= s;
+                    t.sy *= s;
+                }
+                ("scale", 2) => {
+                    t.sx *= num(args[0])?;
+                    t.sy *= num(args[1])?;
+                }
+                ("scalex", 1) => t.sx *= num(args[0])?,
+                ("scaley", 1) => t.sy *= num(args[0])?,
+                _ => return None,
+            }
+        }
+        Some(t).filter(|t| !t.is_identity())
+    }
+
+    fn lerp(a: Transform, b: Transform, t: f32) -> Transform {
+        let f = |x: f32, y: f32| x + (y - x) * t;
+        Transform { tx: f(a.tx, b.tx), ty: f(a.ty, b.ty), txp: f(a.txp, b.txp), typ: f(a.typ, b.typ), sx: f(a.sx, b.sx), sy: f(a.sy, b.sy) }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Declarations kept on the computed style
@@ -313,6 +391,7 @@ pub enum Val {
     Num(f32),
     Px(f32),
     Color(Color),
+    Transform(Transform),
 }
 
 impl Val {
@@ -328,6 +407,7 @@ impl Val {
                 let ch = |cx: u8, cy: u8| if a <= 0.0 { 0.0 } else { (f(cx as f32 * ax, cy as f32 * ay) / a).round().clamp(0.0, 255.0) };
                 Val::Color(Color { r: ch(x.r, y.r) as u8, g: ch(x.g, y.g) as u8, b: ch(x.b, y.b) as u8, a: (a * 255.0).round().clamp(0.0, 255.0) as u8 })
             }
+            (Val::Transform(x), Val::Transform(y)) => Val::Transform(Transform::lerp(x, y, t)),
             _ => b, // not interpolable: flips at the end
         }
     }
@@ -341,6 +421,7 @@ fn parse_val(prop: &str, v: &str) -> Option<Val> {
             Some(Val::Num(n.clamp(0.0, 1.0)))
         }
         "color" | "background-color" => parse_color(&v).map(Val::Color),
+        "transform" => Some(Val::Transform(Transform::parse(&v).unwrap_or(Transform::IDENTITY))),
         "width" | "height" => {
             if v == "0" { Some(Val::Px(0.0)) } else { v.strip_suffix("px")?.trim().parse().ok().map(Val::Px) }
         }
@@ -353,6 +434,7 @@ pub fn base_value(s: &ComputedStyle, prop: &str) -> Option<Val> {
         "opacity" => Val::Num(s.opacity),
         "color" => Val::Color(s.color),
         "background-color" => Val::Color(s.background_color),
+        "transform" => Val::Transform(s.transform.unwrap_or(Transform::IDENTITY)),
         "width" => match s.width { Length::Px(p) => Val::Px(p), _ => return None },
         "height" => match s.height { Length::Px(p) => Val::Px(p), _ => return None },
         _ => return None,
@@ -364,6 +446,7 @@ fn set_value(s: &mut ComputedStyle, prop: &str, v: Val) {
         ("opacity", Val::Num(n)) => s.opacity = n.clamp(0.0, 1.0),
         ("color", Val::Color(c)) => s.color = c,
         ("background-color", Val::Color(c)) => s.background_color = c,
+        ("transform", Val::Transform(t)) => s.transform = Some(t).filter(|t| !t.is_identity()),
         ("width", Val::Px(p)) => s.width = Length::Px(p.max(0.0)),
         ("height", Val::Px(p)) => s.height = Length::Px(p.max(0.0)),
         _ => {}
@@ -472,6 +555,14 @@ pub struct AnimState {
     pub active: bool,
     origin: Instant,
     nodes: HashMap<NodeId, NodeState>,
+}
+
+/// What `AnimState::apply` changed.
+#[derive(Default, Debug, Clone)]
+pub struct Applied {
+    pub nodes: Vec<NodeId>,
+    /// A touched property moves or resizes boxes, so cached layout cannot be reused.
+    pub layout: bool,
 }
 
 pub type SharedAnim = Arc<Mutex<AnimState>>;
@@ -598,17 +689,25 @@ impl AnimState {
         out
     }
 
-    /// Overlay animated values on the cascade result.
-    pub fn apply(&self, dom: &Dom, styles: &mut Styles, sheets: &[Stylesheet]) {
+    /// Overlay animated values on the cascade result. Returns the elements that were touched and
+    /// whether any touched property changes geometry.
+    pub fn apply(&self, dom: &Dom, styles: &mut Styles, sheets: &[Stylesheet]) -> Applied {
+        let mut out = Applied::default();
         for n in dom.descendants(0) {
             let Some(Some(style)) = styles.by_node.get(n) else { continue };
             let ov = self.overrides(n, style, sheets);
+            if ov.is_empty() {
+                continue;
+            }
+            out.nodes.push(n);
+            out.layout |= ov.iter().any(|(p, _)| affects_layout(p));
             if let Some(Some(style)) = styles.by_node.get_mut(n) {
                 for (p, v) in ov {
                     set_value(style, p, v);
                 }
             }
         }
+        out
     }
 
     /// The element's computed style with animated values applied.
@@ -640,6 +739,8 @@ pub fn format_val(v: Val) -> String {
     match v {
         Val::Num(x) => n(x),
         Val::Px(x) => format!("{}px", n(x)),
+        Val::Transform(t) if t.is_identity() => "none".to_string(),
+        Val::Transform(t) => format!("matrix({}, 0, 0, {}, {}, {})", n(t.sx), n(t.sy), n(t.tx), n(t.ty)),
         Val::Color(c) if c.a == 255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
         Val::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, n(c.a as f32 / 255.0)),
     }
@@ -825,5 +926,18 @@ mod tests {
         let t = trans_spec(&m, "opacity").unwrap();
         assert_eq!((t.duration, t.delay), (200.0, 1000.0));
         assert!(trans_spec(&m, "color").is_none());
+    }
+
+    #[test]
+    fn transform_parsing() {
+        let t = Transform::parse("translate(10px, 20px) scale(2)").unwrap();
+        assert_eq!((t.tx, t.ty, t.sx, t.sy), (10.0, 20.0, 2.0, 2.0));
+        // order matters: scale first, then the translation is doubled
+        let t = Transform::parse("scale(2) translate(10px, 0)").unwrap();
+        assert_eq!((t.tx, t.sx), (20.0, 2.0));
+        assert_eq!(Transform::parse("translateY(50%)").unwrap().typ, 0.5);
+        assert!(Transform::parse("none").is_none());
+        assert!(Transform::parse("rotate(45deg)").is_none(), "unsupported functions are ignored, not half-applied");
+        assert!(Transform::parse("translate(1em)").is_none());
     }
 }

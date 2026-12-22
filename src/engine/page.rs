@@ -510,25 +510,33 @@ pub fn render_frame(dom: &Arc<Dom>, base: &str, prev_log: Vec<String>, opts: Ren
 
 pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>, anim: &crate::anim::SharedAnim) -> Rendered {
     let mut opts = opts;
+    let t0 = std::time::Instant::now();
+    let mut last = t0;
+    let mut lap = |n: &str| { if std::env::var_os("MIMESIS_TRACE").is_some() { eprintln!("  {:>10} {:>6.1}ms", n, last.elapsed().as_secs_f64()*1e3); } last = std::time::Instant::now(); };
     fit_viewport_meta(&dom, &mut opts);
     let dom_html = if opts.dump_dom { dom.serialize(0, true) } else { String::new() };
     style::set_zoom(opts.zoom);
     let z = style::zoom();
     let css_vp = (opts.width as f32 / z, opts.height as f32 / z);
     let vp = (opts.width as f32, opts.height as f32);
+    lap("sheets");
     let author = collect_sheets(&dom, base, css_vp, &mut log);
+    lap("pseudo");
     inject_pseudo_elements(&mut dom, &author);
     prepare_for_layout(&mut dom);
+    lap("prepare");
     let ua = Stylesheet::parse(style::UA_CSS, css_vp);
+    lap("ua");
     let mut styles = style::compute_styles(&dom, &ua, &author, StyleCtx { viewport_w: vp.0, viewport_h: vp.1 });
-    let animating = {
+    let (animating, applied) = {
         let mut a = crate::anim::lock(anim);
         let now = a.now;
         a.flush(&dom, &styles, &author, now);
-        a.apply(&dom, &mut styles, &author);
-        a.active
+        let applied = a.apply(&dom, &mut styles, &author);
+        (a.active, applied)
     };
 
+    lap("style+anim");
     // images
     let mut res = Resources::default();
     let mut cache: HashMap<String, Option<Arc<Image>>> = HashMap::new();
@@ -579,6 +587,7 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         let _ = matches!(dom.nodes[n].data, NodeData::Text(_));
     }
 
+    lap("images");
     let bg = layout::canvas_background(&dom, &styles);
     let root = layout::layout_document(&dom, &styles, fonts, &res, vp.0, vp.1);
     let (w, h) = match &root {
@@ -594,12 +603,14 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         (Some(r), true) => crate::inspect::dump_layout(&dom, r),
         _ => String::new(),
     };
+    lap("layout");
     let list = root.as_ref().map(|r| paint::DisplayList::new(r, fonts, bg));
     let first = if opts.windowed { h.min(opts.height.saturating_mul(WINDOW_SCREENS)) } else { h };
     let canvas = match &list {
         Some(l) => l.paint(fonts, w, 0, first),
         None => Canvas::new(w, first, bg),
     };
+    lap("paint");
     let (mut links, mut words, mut nodes) = (vec![], vec![], vec![]);
     if let Some(r) = &root {
         collect_hits(&dom, base, r, &mut links, &mut words);
@@ -731,6 +742,44 @@ s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(
         let text = render(html, 400, 1.0).dom_html;
         let r = render_dom_text(html);
         assert_eq!(r, "0|0.2|0.5|0.5|1|1|block", "{text}");
+    }
+
+    #[test]
+    fn text_in_a_translucent_box_is_faded_once() {
+        let r = render("<body style=margin:0><div style='opacity:.5;font-size:60px;font-weight:bold;color:#000'>HHHH</div></body>", 400, 1.0);
+        let darkest = (0..60).flat_map(|y| (0..300).map(move |x| (x, y))).map(|(x, y)| dark_at(&r, x, y)).max().unwrap();
+        assert!((120..136).contains(&darkest), "black text at 50% over white is ~128, got {darkest}");
+    }
+
+    #[test]
+    fn transforms_translate_and_scale_about_the_centre() {
+        let page = |tf: &str| format!("<body style=margin:0><div style='width:50px;height:50px;background:#000;transform:{tf}'></div></body>");
+        let plain = render(&page("none"), 400, 1.0);
+        assert_eq!((dark_at(&plain, 25, 25), dark_at(&plain, 125, 25), dark_at(&plain, 70, 25)), (255, 0, 0));
+        let moved = render(&page("translate(100px, 0)"), 400, 1.0);
+        assert_eq!((dark_at(&moved, 25, 25), dark_at(&moved, 125, 25)), (0, 255));
+        let doubled = render(&page("scale(2)"), 400, 1.0); // 100px wide, centred on (25,25): -25..75
+        assert_eq!((dark_at(&doubled, 70, 25), dark_at(&doubled, 80, 25)), (255, 0));
+        let both = render(&page("translateX(10px) scale(.5)"), 400, 1.0); // 25px wide centred on (35,25)
+        assert_eq!((dark_at(&both, 25, 25), dark_at(&both, 5, 25), dark_at(&both, 55, 25)), (255, 0, 0));
+        let pct = render(&page("translate(100%, 0)"), 400, 1.0);
+        assert_eq!((dark_at(&pct, 25, 25), dark_at(&pct, 75, 25)), (0, 255));
+    }
+
+    #[test]
+    fn animated_transform_moves_between_frames() {
+        let fonts = FontSystem::load_system().expect("fonts");
+        let html = "<style>@keyframes s{from{transform:translateX(0)}to{transform:translateX(100px)}} body{margin:0} #b{width:20px;height:20px;background:#000;animation:s 1s linear forwards}</style><div id=b></div>";
+        let opts = RenderOptions { width: 300, height: 100, full_page: false, ..RenderOptions::default() };
+        let r = render_html(html, &Url::parse("https://site.test/").unwrap(), opts, &fonts);
+        let dom = r.frame_dom.clone().unwrap();
+        let at = |ms: f64, x: u32| {
+            crate::anim::lock(&r.anim).advance(ms);
+            dark_at(&render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone()), x, 10)
+        };
+        assert_eq!((at(0.0, 10), at(0.0, 60)), (255, 0));
+        assert_eq!((at(500.0, 10), at(500.0, 60)), (0, 255)); // box now spans 50..70
+        assert_eq!((at(1000.0, 110), at(1000.0, 60)), (255, 0));
     }
 
     fn render_dom_text(html: &str) -> String {

@@ -297,7 +297,8 @@ fn with_opacity(mut c: Color, o: f32) -> Color {
 enum Kind {
     Rect { rect: Rect, color: Color, radius: f32 },
     Border { rect: Rect, widths: [f32; 4], colors: [Color; 4], radius: f32 },
-    Text { x: f32, baseline: f32, width: f32, run: Arc<ShapedRun>, px: f32, color: Color, underline: bool, line_through: bool },
+    /// `scale` stretches the shaped glyph offsets when a transform scaled the text (`px` is already scaled)
+    Text { x: f32, baseline: f32, width: f32, run: Arc<ShapedRun>, px: f32, scale: f32, color: Color, underline: bool, line_through: bool },
     Image { rect: Rect, img: Arc<Image> },
     Tiled { rect: Rect, img: Arc<Image> },
 }
@@ -412,6 +413,50 @@ impl<'a> Builder<'a> {
     }
 
     fn emit(&mut self, b: &LayoutBox, depth: u32, z: i32, clip: Option<Rect>, opacity: f32) {
+        let start = self.items.len();
+        self.emit_box(b, depth, z, clip, opacity);
+        if let Some(t) = b.style.transform.filter(|t| !t.is_identity()) {
+            self.transform_items(start, b.border_rect, &t, clip);
+        }
+    }
+
+    /// Apply `t` (about the centre of `r`) to everything the box just emitted.
+    fn transform_items(&mut self, start: usize, r: Rect, t: &crate::anim::Transform, outer_clip: Option<Rect>) {
+        let (ox, oy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let (dx, dy) = (t.tx + t.txp * r.w, t.ty + t.typ * r.h);
+        let (sx, sy) = (t.sx.abs(), t.sy.abs());
+        let k = (sx + sy) / 2.0;
+        let tr = |q: Rect| Rect { x: ox + (q.x - ox) * t.sx + dx, y: oy + (q.y - oy) * t.sy + dy, w: q.w * sx, h: q.h * sy };
+        // fix up a rect that a negative scale mirrored
+        let norm = |q: Rect| Rect { x: if t.sx < 0.0 { q.x - q.w } else { q.x }, y: if t.sy < 0.0 { q.y - q.h } else { q.y }, ..q };
+        for it in &mut self.items[start..] {
+            // a clip inherited from outside the box stays where it is
+            if it.clip != outer_clip {
+                it.clip = it.clip.map(|c| norm(tr(c)));
+            }
+            match &mut it.kind {
+                Kind::Rect { rect, radius, .. } => {
+                    *rect = norm(tr(*rect));
+                    *radius *= k;
+                }
+                Kind::Border { rect, widths, radius, .. } => {
+                    *rect = norm(tr(*rect));
+                    *radius *= k;
+                    *widths = [widths[0] * sy, widths[1] * sx, widths[2] * sy, widths[3] * sx];
+                }
+                Kind::Image { rect, .. } | Kind::Tiled { rect, .. } => *rect = norm(tr(*rect)),
+                Kind::Text { x, baseline, width, px, scale, .. } => {
+                    *x = ox + (*x - ox) * t.sx + dx;
+                    *baseline = oy + (*baseline - oy) * t.sy + dy;
+                    *width *= sx;
+                    *px *= k;
+                    *scale *= k;
+                }
+            }
+        }
+    }
+
+    fn emit_box(&mut self, b: &LayoutBox, depth: u32, z: i32, clip: Option<Rect>, opacity: f32) {
         let s = &b.style;
         let opacity = opacity * s.opacity;
         let mut z = z;
@@ -508,7 +553,8 @@ impl<'a> Builder<'a> {
                 match f {
                     Frag::Text(t) => {
                         if t.style.visible && !t.text.trim().is_empty() || (t.style.visible && (t.style.underline || t.style.line_through)) {
-                            self.push(z, child_clip, opacity * t.style.opacity, Kind::Text { x: t.x, baseline: t.baseline, width: t.width, run: t.run.clone(), px: t.px, color: t.style.color, underline: t.style.underline, line_through: t.style.line_through });
+                            let text_opacity = if Rc::ptr_eq(&t.style, &b.style) || b.host_style.as_ref().is_some_and(|h| Rc::ptr_eq(&t.style, h)) { opacity } else { opacity * t.style.opacity };
+                            self.push(z, child_clip, text_opacity, Kind::Text { x: t.x, baseline: t.baseline, width: t.width, run: t.run.clone(), px: t.px, scale: 1.0, color: t.style.color, underline: t.style.underline, line_through: t.style.line_through });
                         }
                     }
                     Frag::Atomic(ab) => self.emit(ab, depth + 1, z, child_clip, opacity),
@@ -552,7 +598,7 @@ impl<'a> Builder<'a> {
                 let font = self.fonts.pick(&b.style.font_family, b.style.font_weight, b.style.italic);
                 let run = self.fonts.shape(font, &format!("{}.", m.number), px, 0.0);
                 let w = run.width;
-                self.push(z, clip, opacity, Kind::Text { x: left - w - px * 0.3, baseline, width: w, run, px, color: b.style.color, underline: b.style.underline, line_through: b.style.line_through });
+                self.push(z, clip, opacity, Kind::Text { x: left - w - px * 0.3, baseline, width: w, run, px, scale: 1.0, color: b.style.color, underline: b.style.underline, line_through: b.style.line_through });
             }
             ListStyle::None => {}
         }
@@ -640,7 +686,7 @@ impl DisplayList {
                     canvas.fill_rect(Rect { x: r.right() - widths[1], y: r.y + widths[0], w: widths[1], h: r.h - widths[0] - widths[2] }, colors[1], clip, o);
                 }
             }
-            Kind::Text { x, baseline, width: tw, ref run, px, color: ink, underline, line_through } => {
+            Kind::Text { x, baseline, width: tw, ref run, px, scale, color: ink, underline, line_through } => {
                 let baseline = baseline - top;
                 let color = with_opacity(ink, o);
                 for g in &run.glyphs {
@@ -649,8 +695,8 @@ impl DisplayList {
                     if m.width == 0 || m.height == 0 {
                         continue;
                     }
-                    let gx = (x + g.x + m.xmin as f32).round() as i32;
-                    let gy = (baseline + g.y - m.ymin as f32 - m.height as f32).round() as i32;
+                    let gx = (x + g.x * scale + m.xmin as f32).round() as i32;
+                    let gy = (baseline + g.y * scale - m.ymin as f32 - m.height as f32).round() as i32;
                     for row in 0..m.height {
                         for col in 0..m.width {
                             let a = cov[row * m.width + col];
