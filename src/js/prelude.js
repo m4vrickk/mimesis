@@ -205,8 +205,15 @@
     closest(s) { for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (n.matches(s)) return n; return null; }
     getElementsByTagName(t) { return this.querySelectorAll(t); }
     getElementsByClassName(c) { return this.querySelectorAll('.' + c.trim().split(/\s+/).join('.')); }
-    getBoundingClientRect() { N('flush', String(now)); return { x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
-    get clientWidth() { return 0; } get clientHeight() { return 0; }
+    // [x, y, w, h, borderTop, borderRight, borderBottom, borderLeft] from a real layout, or null (detached / not rendered)
+    __geom() { const v = N('rect', this.__id, String(now)); return v === null ? null : J(v); }
+    getBoundingClientRect() {
+      const r = this.__geom() || [0, 0, 0, 0, 0, 0, 0, 0], sy = g.scrollY || 0, sx = g.scrollX || 0;
+      const x = r[0] - sx, y = r[1] - sy;
+      return { x, y, left: x, top: y, width: r[2], height: r[3], right: x + r[2], bottom: y + r[3], toJSON() { return { x, y, width: r[2], height: r[3] }; } };
+    }
+    get clientWidth() { if (this === g.document.documentElement) return g.innerWidth; const r = this.__geom(); return r ? Math.round(r[2] - r[5] - r[7]) : 0; }
+    get clientHeight() { if (this === g.document.documentElement) return g.innerHeight; const r = this.__geom(); return r ? Math.round(r[3] - r[4] - r[6]) : 0; }
     focus() {
       if (!isFocusable(this) || g.__focused === this) return;
       const prev = g.__focused;

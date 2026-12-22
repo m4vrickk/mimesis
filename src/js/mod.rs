@@ -42,6 +42,7 @@ struct Host {
     sheets: Rc<Vec<Stylesheet>>,
     ua: Option<Rc<Stylesheet>>,
     styles: Option<(u64, Rc<Styles>)>,
+    layout: Option<(u64, Option<Rc<crate::layout::LayoutBox>>)>,
 }
 
 /// Which stylesheets does the page have right now? (inline text and link targets)
@@ -86,6 +87,94 @@ fn script_styles(h: &mut Host, now: f64) -> (Rc<Styles>, Rc<Vec<Stylesheet>>) {
         a.flush(&h.dom, &styles, &h.sheets, now);
     }
     (styles, h.sheets.clone())
+}
+
+thread_local! {
+    /// Fonts for script-side layout, loaded the first time a script asks for geometry.
+    static FONTS: RefCell<Option<Option<crate::font::FontSystem>>> = const { RefCell::new(None) };
+}
+
+/// Layout of the script's DOM (cached per revision) for geometry queries. Images are not loaded here,
+/// so boxes that depend on an image's natural size are measured without it.
+fn script_layout(h: &mut Host, now: f64) -> Option<Rc<crate::layout::LayoutBox>> {
+    let (styles, _) = script_styles(h, now);
+    if let Some((rev, l)) = &h.layout {
+        if *rev == h.rev {
+            return l.clone();
+        }
+    }
+    let built = FONTS.with(|f| {
+        let mut f = f.borrow_mut();
+        let fonts = f.get_or_insert_with(|| crate::font::FontSystem::load_system().ok()).as_ref()?;
+        crate::layout::layout_document(&h.dom, &styles, fonts, &crate::layout::Resources::default(), h.vw, h.vh)
+    });
+    let built = built.map(Rc::new);
+    h.layout = Some((h.rev, built.clone()));
+    built
+}
+
+fn is_descendant(dom: &Dom, mut n: usize, anc: usize) -> bool {
+    loop {
+        if n == anc {
+            return true;
+        }
+        match dom.parent(n) {
+            Some(p) => n = p,
+            None => return false,
+        }
+    }
+}
+
+fn union(a: Option<crate::layout::Rect>, b: crate::layout::Rect) -> Option<crate::layout::Rect> {
+    Some(match a {
+        None => b,
+        Some(a) => {
+            let (x0, y0, x1, y1) = (a.x.min(b.x), a.y.min(b.y), (a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+            crate::layout::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        }
+    })
+}
+
+/// The element's own box if it has one.
+fn find_box(b: &crate::layout::LayoutBox, id: usize) -> Option<&crate::layout::LayoutBox> {
+    use crate::layout::Frag;
+    if b.node == Some(id) {
+        return Some(b);
+    }
+    for c in b.children.iter().chain(b.abs_children.iter()) {
+        if let Some(f) = find_box(c, id) {
+            return Some(f);
+        }
+    }
+    for l in &b.lines {
+        for f in &l.frags {
+            if let Frag::Atomic(ab) = f {
+                if let Some(x) = find_box(ab, id) {
+                    return Some(x);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inline elements have no box: cover the line boxes of the text inside them.
+fn inline_rect(b: &crate::layout::LayoutBox, dom: &Dom, id: usize, acc: &mut Option<crate::layout::Rect>) {
+    use crate::layout::Frag;
+    for l in &b.lines {
+        for f in &l.frags {
+            match f {
+                Frag::Text(t) if t.node.is_some_and(|n| is_descendant(dom, n, id)) => {
+                    *acc = union(*acc, crate::layout::Rect { x: t.x, y: l.y, w: t.width, h: l.height });
+                }
+                Frag::Atomic(ab) => inline_rect(ab, dom, id, acc),
+                _ => {}
+            }
+        }
+    }
+    for c in b.children.iter().chain(b.abs_children.iter()) {
+        inline_rect(c, dom, id, acc);
+    }
 }
 
 fn computed_value(s: &ComputedStyle, prop: &str) -> Option<String> {
@@ -207,6 +296,29 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             let now: f64 = arg_str(args, 1, ctx)?.parse().unwrap_or(0.0);
             with_host(|h| script_styles(h, now));
             return Ok(JsValue::undefined());
+        }
+        "rect" => {
+            // [x, y, w, h, border-top, border-right, border-bottom, border-left] in CSS px, or null
+            let id = arg_id(args, 1, ctx)? as usize;
+            let now: f64 = arg_str(args, 2, ctx)?.parse().unwrap_or(0.0);
+            return Ok(with_host(|h| {
+                if id >= h.dom.nodes.len() || h.dom.element(id).is_none() {
+                    return JsValue::null();
+                }
+                let Some(root) = script_layout(h, now) else { return JsValue::null() };
+                let (r, border) = match find_box(&root, id) {
+                    Some(b) if b.style.display != Display::None => (b.border_rect, b.border),
+                    _ => {
+                        let mut acc = None;
+                        inline_rect(&root, &h.dom, id, &mut acc);
+                        match acc {
+                            Some(r) => (r, [0.0; 4]),
+                            None => return JsValue::null(),
+                        }
+                    }
+                };
+                s(format!("[{},{},{},{},{},{},{},{}]", r.x, r.y, r.w, r.h, border[0], border[1], border[2], border[3]))
+            }));
         }
         "computed" => {
             let id = arg_id(args, 1, ctx)? as usize;
@@ -530,7 +642,7 @@ fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, so
         return None;
     }
     let dom = dom.take()?;
-    HOST.with(|h| *h.borrow_mut() = Some(Host { clock: 0.0, change_at: None, rev: 0, sheet_sig: (u64::MAX, String::new()), sheets: Rc::new(vec![]), ua: None, styles: None, anim: anim.clone(), dirty: false, dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
+    HOST.with(|h| *h.borrow_mut() = Some(Host { clock: 0.0, change_at: None, rev: 0, sheet_sig: (u64::MAX, String::new()), sheets: Rc::new(vec![]), ua: None, styles: None, layout: None, anim: anim.clone(), dirty: false, dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
     let mut ctx = Context::default();
     let _ = ctx.register_global_callable(js_string!("__native"), 1, NativeFunction::from_fn_ptr(native));
     eval(&mut ctx, "prelude", include_str!("prelude.js"));
@@ -767,5 +879,15 @@ mod tests {
         assert_eq!(r, r#"["<p>llo <b>big</b> world</p><p>sec</p>","llo big worldsec",false,"<p>He</p><p>ond</p>",2,true]"#);
         let r = probe("const d=document.createElement('div');d.innerHTML='<i>a</i><i>b</i>';const r=document.createRange();r.selectNodeContents(d);const w=document.createElement('u');r.surroundContents(w);const q=document.createRange();q.setStart(d,1);q.setEnd(d,0);return [d.innerHTML,q.collapsed,r.commonAncestorContainer===d,r.compareBoundaryPoints(0,q)]");
         assert_eq!(r, r#"["<u><i>a</i><i>b</i></u>",true,true,0]"#);
+    }
+
+    #[test]
+    fn geometry_comes_from_a_real_layout() {
+        let r = run("document.body.style.margin='0';\
+document.body.insertAdjacentHTML('beforeend','<div id=w style=\"position:absolute;left:0;top:0;width:300px\"><div id=box style=\"margin:10px 0 0 20px;padding:5px;border:2px solid #000;width:100px;height:30px\"></div><div id=hid style=\"display:none;width:50px\"></div><p id=txt style=\"margin:0\">hello <span id=sp>inline words</span> end</p></div>');\
+var q=id=>document.getElementById(id),b=q('box').getBoundingClientRect(),ab=document.createElement('div');ab.style.cssText='position:absolute;left:7px;top:9px;width:40px;height:20px';document.body.appendChild(ab);\
+var a=ab.getBoundingClientRect(),sp=q('sp').getBoundingClientRect(),det=document.createElement('div').getBoundingClientRect();\
+q('o').textContent=JSON.stringify([[b.x,b.y,b.width,b.height],[q('box').offsetWidth,q('box').offsetHeight,q('box').clientWidth,q('box').clientHeight,q('box').clientLeft],[a.x,a.y,a.width,a.height],q('hid').getBoundingClientRect().width,q('hid').offsetHeight,sp.width>40&&sp.height>8&&sp.x>20,det.width,document.documentElement.clientWidth]);");
+        assert_eq!(r, "[[20,10,114,44],[114,44,110,40,2],[7,9,40,20],0,0,true,0,800]");
     }
 }
