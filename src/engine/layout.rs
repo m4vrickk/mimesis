@@ -13,7 +13,7 @@ use crate::dom::{Dom, NodeData, NodeId, DOCUMENT};
 use crate::font::{FontSystem, ShapedRun};
 use crate::style::*;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -103,6 +103,9 @@ pub struct LayoutBox {
     pub bg_image: Option<Arc<Image>>,
     pub marker: Option<Marker>,
     pub last_baseline: Option<f32>,
+    /// For anonymous boxes: the style of the element they were made for. Text laid out straight in
+    /// the anonymous box still carries that style, whose opacity the real box already applies.
+    pub host_style: Option<Rc<ComputedStyle>>,
 }
 
 impl LayoutBox {
@@ -122,6 +125,7 @@ impl LayoutBox {
             bg_image: None,
             marker: None,
             last_baseline: None,
+            host_style: None,
         }
     }
 
@@ -989,6 +993,7 @@ impl<'a> Layouter<'a> {
         anon_style.clip_overflow = false;
         let anon_style = Rc::new(anon_style);
         let mut b = LayoutBox::new(None, anon_style.clone());
+        b.host_style = Some(parent_style.clone());
         let mut items = vec![];
         let mut abs_nodes = vec![];
         self.collect_inline(run, &mut items, &mut abs_nodes);

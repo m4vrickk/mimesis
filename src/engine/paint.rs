@@ -8,6 +8,7 @@ use crate::font::{FontSystem, ShapedRun};
 use crate::layout::*;
 use crate::style::{ComputedStyle, ListStyle};
 
+#[derive(Clone)]
 pub struct Canvas {
     pub w: u32,
     pub h: u32,
@@ -294,14 +295,17 @@ fn with_opacity(mut c: Color, o: f32) -> Color {
     c
 }
 
+#[derive(Clone)]
 enum Kind {
     Rect { rect: Rect, color: Color, radius: f32 },
     Border { rect: Rect, widths: [f32; 4], colors: [Color; 4], radius: f32 },
-    Text { x: f32, baseline: f32, width: f32, run: Arc<ShapedRun>, px: f32, color: Color, underline: bool, line_through: bool },
+    /// `scale` stretches the shaped glyph offsets when a transform scaled the text (`px` is already scaled)
+    Text { x: f32, baseline: f32, width: f32, run: Arc<ShapedRun>, px: f32, scale: f32, color: Color, underline: bool, line_through: bool },
     Image { rect: Rect, img: Arc<Image> },
     Tiled { rect: Rect, img: Arc<Image> },
 }
 
+#[derive(Clone)]
 struct Item {
     key: (i32, usize),
     clip: Option<Rect>,
@@ -412,6 +416,50 @@ impl<'a> Builder<'a> {
     }
 
     fn emit(&mut self, b: &LayoutBox, depth: u32, z: i32, clip: Option<Rect>, opacity: f32) {
+        let start = self.items.len();
+        self.emit_box(b, depth, z, clip, opacity);
+        if let Some(t) = b.style.transform.filter(|t| !t.is_identity()) {
+            self.transform_items(start, b.border_rect, &t, clip);
+        }
+    }
+
+    /// Apply `t` (about the centre of `r`) to everything the box just emitted.
+    fn transform_items(&mut self, start: usize, r: Rect, t: &crate::anim::Transform, outer_clip: Option<Rect>) {
+        let (ox, oy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let (dx, dy) = (t.tx + t.txp * r.w, t.ty + t.typ * r.h);
+        let (sx, sy) = (t.sx.abs(), t.sy.abs());
+        let k = (sx + sy) / 2.0;
+        let tr = |q: Rect| Rect { x: ox + (q.x - ox) * t.sx + dx, y: oy + (q.y - oy) * t.sy + dy, w: q.w * sx, h: q.h * sy };
+        // fix up a rect that a negative scale mirrored
+        let norm = |q: Rect| Rect { x: if t.sx < 0.0 { q.x - q.w } else { q.x }, y: if t.sy < 0.0 { q.y - q.h } else { q.y }, ..q };
+        for it in &mut self.items[start..] {
+            // a clip inherited from outside the box stays where it is
+            if it.clip != outer_clip {
+                it.clip = it.clip.map(|c| norm(tr(c)));
+            }
+            match &mut it.kind {
+                Kind::Rect { rect, radius, .. } => {
+                    *rect = norm(tr(*rect));
+                    *radius *= k;
+                }
+                Kind::Border { rect, widths, radius, .. } => {
+                    *rect = norm(tr(*rect));
+                    *radius *= k;
+                    *widths = [widths[0] * sy, widths[1] * sx, widths[2] * sy, widths[3] * sx];
+                }
+                Kind::Image { rect, .. } | Kind::Tiled { rect, .. } => *rect = norm(tr(*rect)),
+                Kind::Text { x, baseline, width, px, scale, .. } => {
+                    *x = ox + (*x - ox) * t.sx + dx;
+                    *baseline = oy + (*baseline - oy) * t.sy + dy;
+                    *width *= sx;
+                    *px *= k;
+                    *scale *= k;
+                }
+            }
+        }
+    }
+
+    fn emit_box(&mut self, b: &LayoutBox, depth: u32, z: i32, clip: Option<Rect>, opacity: f32) {
         let s = &b.style;
         let opacity = opacity * s.opacity;
         let mut z = z;
@@ -508,7 +556,8 @@ impl<'a> Builder<'a> {
                 match f {
                     Frag::Text(t) => {
                         if t.style.visible && !t.text.trim().is_empty() || (t.style.visible && (t.style.underline || t.style.line_through)) {
-                            self.push(z, child_clip, opacity * t.style.opacity, Kind::Text { x: t.x, baseline: t.baseline, width: t.width, run: t.run.clone(), px: t.px, color: t.style.color, underline: t.style.underline, line_through: t.style.line_through });
+                            let text_opacity = if Rc::ptr_eq(&t.style, &b.style) || b.host_style.as_ref().is_some_and(|h| Rc::ptr_eq(&t.style, h)) { opacity } else { opacity * t.style.opacity };
+                            self.push(z, child_clip, text_opacity, Kind::Text { x: t.x, baseline: t.baseline, width: t.width, run: t.run.clone(), px: t.px, scale: 1.0, color: t.style.color, underline: t.style.underline, line_through: t.style.line_through });
                         }
                     }
                     Frag::Atomic(ab) => self.emit(ab, depth + 1, z, child_clip, opacity),
@@ -552,7 +601,7 @@ impl<'a> Builder<'a> {
                 let font = self.fonts.pick(&b.style.font_family, b.style.font_weight, b.style.italic);
                 let run = self.fonts.shape(font, &format!("{}.", m.number), px, 0.0);
                 let w = run.width;
-                self.push(z, clip, opacity, Kind::Text { x: left - w - px * 0.3, baseline, width: w, run, px, color: b.style.color, underline: b.style.underline, line_through: b.style.line_through });
+                self.push(z, clip, opacity, Kind::Text { x: left - w - px * 0.3, baseline, width: w, run, px, scale: 1.0, color: b.style.color, underline: b.style.underline, line_through: b.style.line_through });
             }
             ListStyle::None => {}
         }
@@ -599,12 +648,77 @@ impl Kind {
 }
 
 /// Everything needed to paint any part of a laid-out page, without keeping a bitmap of all of it.
+#[derive(Clone)]
 pub struct DisplayList {
     items: Vec<Item>,
     pub bg: Color,
 }
 
+/// Equal shaped text, even when a new layout shaped it again.
+fn same_run(a: &Arc<ShapedRun>, b: &Arc<ShapedRun>) -> bool {
+    Arc::ptr_eq(a, b) || (a.font == b.font && a.glyphs.len() == b.glyphs.len() && a.glyphs.iter().zip(&b.glyphs).all(|(p, q)| p.id == q.id && p.x == q.x && p.y == q.y))
+}
+
+fn same_image(a: &Arc<Image>, b: &Arc<Image>) -> bool {
+    Arc::ptr_eq(a, b) || (a.w == b.w && a.h == b.h && a.rgba == b.rgba)
+}
+
+fn same_kind(a: &Kind, b: &Kind) -> bool {
+    match (a, b) {
+        (Kind::Rect { rect: r1, color: c1, radius: d1 }, Kind::Rect { rect: r2, color: c2, radius: d2 }) => r1 == r2 && c1 == c2 && d1 == d2,
+        (Kind::Border { rect: r1, widths: w1, colors: c1, radius: d1 }, Kind::Border { rect: r2, widths: w2, colors: c2, radius: d2 }) => r1 == r2 && w1 == w2 && c1 == c2 && d1 == d2,
+        (
+            Kind::Text { x: x1, baseline: b1, width: w1, run: u1, px: p1, scale: s1, color: c1, underline: l1, line_through: t1 },
+            Kind::Text { x: x2, baseline: b2, width: w2, run: u2, px: p2, scale: s2, color: c2, underline: l2, line_through: t2 },
+        ) => x1 == x2 && b1 == b2 && w1 == w2 && same_run(u1, u2) && p1 == p2 && s1 == s2 && c1 == c2 && l1 == l2 && t1 == t2,
+        (Kind::Image { rect: r1, img: i1 }, Kind::Image { rect: r2, img: i2 }) | (Kind::Tiled { rect: r1, img: i1 }, Kind::Tiled { rect: r2, img: i2 }) => r1 == r2 && same_image(i1, i2),
+        _ => false,
+    }
+}
+
 impl DisplayList {
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Row ranges (merged, ascending) whose pixels differ from `old`. `None` when the two lists are not
+    /// item-for-item comparable (something appeared or disappeared), so the caller must repaint fully.
+    pub fn dirty_bands(&self, old: &DisplayList) -> Option<Vec<(f32, f32)>> {
+        if self.items.len() != old.items.len() || self.bg != old.bg {
+            return None;
+        }
+        let mut bands: Vec<(f32, f32)> = vec![];
+        for (a, b) in self.items.iter().zip(&old.items) {
+            if a.key == b.key && a.clip == b.clip && a.opacity == b.opacity && same_kind(&a.kind, &b.kind) {
+                continue;
+            }
+            bands.push(a.kind.rows());
+            bands.push(b.kind.rows());
+        }
+        bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<(f32, f32)> = vec![];
+        for b in bands {
+            match out.last_mut() {
+                Some(l) if b.0 <= l.1 => l.1 = l.1.max(b.1),
+                _ => out.push(b),
+            }
+        }
+        Some(out)
+    }
+
+    /// Repaint the rows `y0..y1` of a canvas whose first row is page row `canvas_top`.
+    pub fn repaint_band(&self, fonts: &FontSystem, canvas: &mut Canvas, canvas_top: u32, y0: f32, y1: f32) {
+        let lo = (y0.floor().max(canvas_top as f32) as u32).min(canvas_top + canvas.h);
+        let hi = (y1.ceil().max(0.0) as u32).min(canvas_top + canvas.h);
+        if hi <= lo {
+            return;
+        }
+        let band = self.paint(fonts, canvas.w, lo, hi - lo);
+        let stride = canvas.w as usize * 4;
+        let at = (lo - canvas_top) as usize * stride;
+        canvas.data[at..at + band.data.len()].copy_from_slice(&band.data);
+    }
+
     pub fn new(root: &LayoutBox, fonts: &FontSystem, bg: Color) -> DisplayList {
         let mut builder = Builder { fonts, items: vec![], seq: 0 };
         builder.emit(root, 0, 0, None, 1.0);
@@ -640,7 +754,7 @@ impl DisplayList {
                     canvas.fill_rect(Rect { x: r.right() - widths[1], y: r.y + widths[0], w: widths[1], h: r.h - widths[0] - widths[2] }, colors[1], clip, o);
                 }
             }
-            Kind::Text { x, baseline, width: tw, ref run, px, color: ink, underline, line_through } => {
+            Kind::Text { x, baseline, width: tw, ref run, px, scale, color: ink, underline, line_through } => {
                 let baseline = baseline - top;
                 let color = with_opacity(ink, o);
                 for g in &run.glyphs {
@@ -649,8 +763,8 @@ impl DisplayList {
                     if m.width == 0 || m.height == 0 {
                         continue;
                     }
-                    let gx = (x + g.x + m.xmin as f32).round() as i32;
-                    let gy = (baseline + g.y - m.ymin as f32 - m.height as f32).round() as i32;
+                    let gx = (x + g.x * scale + m.xmin as f32).round() as i32;
+                    let gy = (baseline + g.y * scale - m.ymin as f32 - m.height as f32).round() as i32;
                     for row in 0..m.height {
                         for col in 0..m.width {
                             let a = cov[row * m.width + col];

@@ -46,11 +46,13 @@ pub struct RenderOptions {
     /// The user's per-site zoom factor (already included in `zoom`); kept so a wide
     /// `<meta viewport>` can be fitted and still respond to pinch/menu zoom.
     pub site_zoom: f32,
+    /// Where the page is scrolled (device px): a windowed page paints the band around it.
+    pub scroll: u32,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { width: 1024, height: 768, full_page: true, windowed: false, dump_layout: false, dump_dom: false, zoom: 1.0, site_zoom: 1.0 }
+        RenderOptions { width: 1024, height: 768, full_page: true, windowed: false, dump_layout: false, dump_dom: false, zoom: 1.0, site_zoom: 1.0, scroll: 0 }
     }
 }
 
@@ -472,8 +474,9 @@ pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &Font
     log.extend(res.log);
     let dom0 = res.dom;
     let title = dom0.find_by_tag("title").map(|t| dom0.text_content(t).trim().to_string()).unwrap_or_default();
-    let spare = js.is_none().then(|| dom0.clone());
-    let mut r = render_dom(dom0, base, opts, fonts, title, log, &anim);
+    let spare = js.is_none().then(|| Arc::new(dom0.clone()));
+    let key = layout_key(&anim, spare.as_ref().map_or(res.rev, |d| Arc::as_ptr(d) as usize as u64));
+    let mut r = render_dom(dom0, base, opts, fonts, title, log, &anim, Some(key));
     r.js = js;
     r.next_timer = res.next_timer;
     r.schedule_frames(spare);
@@ -482,12 +485,12 @@ pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &Font
 
 impl Rendered {
     /// While something animates the page wants a frame every ~16 ms (the app caps the rate).
-    fn schedule_frames(&mut self, spare: Option<Dom>) {
+    fn schedule_frames(&mut self, spare: Option<Arc<Dom>>) {
         if !self.animating {
             return;
         }
         if self.js.is_none() {
-            self.frame_dom = spare.map(Arc::new);
+            self.frame_dom = spare;
         }
         let next = std::time::Instant::now() + std::time::Duration::from_millis(16);
         self.next_timer = Some(self.next_timer.map_or(next, |t| t.min(next)));
@@ -503,32 +506,139 @@ pub fn render_frame(dom: &Arc<Dom>, base: &str, prev_log: Vec<String>, opts: Ren
         a.advance(now);
     }
     let title = dom.find_by_tag("title").map(|t| dom.text_content(t).trim().to_string()).unwrap_or_default();
-    let mut r = render_dom((**dom).clone(), &base, opts, fonts, title, prev_log, &anim);
-    r.schedule_frames(Some((**dom).clone()));
+    let key = layout_key(&anim, Arc::as_ptr(dom) as usize as u64);
+    let mut r = render_dom((**dom).clone(), &base, opts, fonts, title, prev_log, &anim, Some(key));
+    r.schedule_frames(Some(dom.clone()));
     r
 }
 
-pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>, anim: &crate::anim::SharedAnim) -> Rendered {
+/// Identifies one version of a page's DOM for layout reuse: the animation state of the page plus a
+/// revision counter (scripted pages) or the address of the immutable DOM (script-free pages).
+pub fn layout_key(anim: &crate::anim::SharedAnim, rev: u64) -> u64 {
+    (Arc::as_ptr(anim) as usize as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ rev
+}
+
+type LayoutSig = (u32, u32, u32, bool, bool, u32, u32);
+
+/// The last layout of a few pages, so frames that only change opacity or transform skip layout.
+struct CachedLayout {
+    key: u64,
+    sig: LayoutSig,
+    root: layout::LayoutBox,
+    touched: Vec<NodeId>,
+}
+
+/// What an animating page last painted (display list, bitmap, top row), keyed by its animation state,
+/// so the next frame can repaint only the rows whose items changed, whether or not layout was reused.
+struct PaintedFrame {
+    page: u64,
+    list: paint::DisplayList,
+    canvas: Canvas,
+    top: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static REUSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static BAND_REPAINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    static PAINTS: std::cell::RefCell<Vec<PaintedFrame>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LAYOUTS: std::cell::RefCell<Vec<CachedLayout>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Give boxes (and text sharing their style) the freshly animated styles. False when some node has no
+/// box of its own (an inline element), in which case the layout cannot be patched.
+fn patch_styles(b: &mut layout::LayoutBox, map: &HashMap<NodeId, Rc<style::ComputedStyle>>, found: &mut usize) {
+    if let Some(new) = b.node.and_then(|n| map.get(&n)) {
+        *found += 1;
+        let old = b.style.clone();
+        for l in &mut b.lines {
+            for f in &mut l.frags {
+                if let layout::Frag::Text(t) = f {
+                    if Rc::ptr_eq(&t.style, &old) {
+                        t.style = new.clone();
+                    }
+                }
+            }
+        }
+        for c in &mut b.children {
+            if c.host_style.as_ref().is_some_and(|h| Rc::ptr_eq(h, &old)) {
+                c.host_style = Some(new.clone());
+            }
+        }
+        if b.host_style.as_ref().is_some_and(|h| Rc::ptr_eq(h, &old)) {
+            b.host_style = Some(new.clone());
+        }
+        b.style = new.clone();
+    }
+    for c in b.children.iter_mut().chain(b.abs_children.iter_mut()) {
+        patch_styles(c, map, found);
+    }
+    for l in &mut b.lines {
+        for f in &mut l.frags {
+            if let layout::Frag::Atomic(ab) = f {
+                patch_styles(ab, map, found);
+            }
+        }
+    }
+}
+
+pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>, anim: &crate::anim::SharedAnim, key: Option<u64>) -> Rendered {
     let mut opts = opts;
+    let t0 = std::time::Instant::now();
+    let mut last = t0;
+    let mut lap = |n: &str| { if std::env::var_os("MIMESIS_TRACE").is_some() { eprintln!("  {:>10} {:>6.1}ms", n, last.elapsed().as_secs_f64()*1e3); } last = std::time::Instant::now(); };
     fit_viewport_meta(&dom, &mut opts);
     let dom_html = if opts.dump_dom { dom.serialize(0, true) } else { String::new() };
     style::set_zoom(opts.zoom);
     let z = style::zoom();
     let css_vp = (opts.width as f32 / z, opts.height as f32 / z);
     let vp = (opts.width as f32, opts.height as f32);
+    lap("sheets");
     let author = collect_sheets(&dom, base, css_vp, &mut log);
+    lap("pseudo");
     inject_pseudo_elements(&mut dom, &author);
     prepare_for_layout(&mut dom);
+    lap("prepare");
     let ua = Stylesheet::parse(style::UA_CSS, css_vp);
+    lap("ua");
     let mut styles = style::compute_styles(&dom, &ua, &author, StyleCtx { viewport_w: vp.0, viewport_h: vp.1 });
-    let animating = {
+    let (animating, applied) = {
         let mut a = crate::anim::lock(anim);
         let now = a.now;
         a.flush(&dom, &styles, &author, now);
-        a.apply(&dom, &mut styles, &author);
-        a.active
+        let applied = a.apply(&dom, &mut styles, &author);
+        (a.active, applied)
     };
 
+    lap("style+anim");
+    let sig: LayoutSig = (opts.width, opts.height, opts.zoom.to_bits(), opts.windowed, opts.full_page, vp.0.to_bits(), vp.1.to_bits());
+    // Frames that only animate opacity/transform/colours keep the previous layout and swap in styles.
+    let mut reused: Option<layout::LayoutBox> = None;
+    if let (Some(k), false) = (key, applied.layout) {
+        let hit = LAYOUTS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.iter().position(|e| e.key == k && e.sig == sig).map(|i| c.remove(i))
+        });
+        if let Some(mut e) = hit {
+            let map: HashMap<NodeId, Rc<style::ComputedStyle>> = e.touched.iter().chain(applied.nodes.iter()).filter_map(|&n| styles.get(n).map(|s| (n, Rc::new(s.clone())))).collect();
+            let mut found = 0;
+            patch_styles(&mut e.root, &map, &mut found);
+            if found == map.len() {
+                reused = Some(e.root);
+            }
+        }
+    }
+    #[cfg(test)]
+    if reused.is_some() {
+        REUSES.with(|r| r.set(r.get() + 1));
+    }
+    let was_reused = reused.is_some();
+    let root = if let Some(r) = reused {
+        Some(r)
+    } else {
     // images
     let mut res = Resources::default();
     let mut cache: HashMap<String, Option<Arc<Image>>> = HashMap::new();
@@ -579,8 +689,11 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         let _ = matches!(dom.nodes[n].data, NodeData::Text(_));
     }
 
+    lap("images");
+    layout::layout_document(&dom, &styles, fonts, &res, vp.0, vp.1)
+    };
+    let _ = was_reused;
     let bg = layout::canvas_background(&dom, &styles);
-    let root = layout::layout_document(&dom, &styles, fonts, &res, vp.0, vp.1);
     let (w, h) = match &root {
         Some(r) => {
             let dh = paint::document_height(r).ceil().max(1.0);
@@ -594,18 +707,66 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         (Some(r), true) => crate::inspect::dump_layout(&dom, r),
         _ => String::new(),
     };
+    lap("layout");
     let list = root.as_ref().map(|r| paint::DisplayList::new(r, fonts, bg));
     let first = if opts.windowed { h.min(opts.height.saturating_mul(WINDOW_SCREENS)) } else { h };
+    // a windowed page paints the band around the scroll position, as `show` would
+    let top = if opts.windowed { opts.scroll.saturating_sub(opts.height).min(h.saturating_sub(first)) } else { 0 };
+    let page_id = Arc::as_ptr(anim) as usize as u64;
+    let prev_paint = PAINTS.with(|p| {
+        let mut p = p.borrow_mut();
+        p.iter().position(|e| e.page == page_id).map(|i| p.remove(i))
+    });
     let canvas = match &list {
-        Some(l) => l.paint(fonts, w, 0, first),
+        Some(l) => match prev_paint {
+            // same window as the last frame: only the rows whose items changed need painting
+            Some(PaintedFrame { list: old, canvas: mut c, top: t, .. }) if t == top && c.w == w && c.h == first && l.dirty_bands(&old).is_some() => {
+                #[cfg(test)]
+                BAND_REPAINTS.with(|r| r.set(r.get() + 1));
+                for (y0, y1) in l.dirty_bands(&old).unwrap_or_default() {
+                    l.repaint_band(fonts, &mut c, top, y0, y1);
+                }
+                c
+            }
+            other => {
+                if std::env::var_os("MIMESIS_TRACE").is_some() {
+                    match &other {
+                        None => eprintln!("  full paint: no previous paint (reused layout: {was_reused})"),
+                        Some(PaintedFrame { list: old, canvas: c, top: t, .. }) => eprintln!("  full paint: window {t}/{top} size {}x{} vs {w}x{first}, items {} vs {} bg_eq {}", c.w, c.h, old.len(), l.len(), old.bg == l.bg),
+                    }
+                }
+                l.paint(fonts, w, top, first)
+            }
+        },
         None => Canvas::new(w, first, bg),
     };
+    if animating && opts.windowed {
+        if let Some(l) = &list {
+            PAINTS.with(|p| {
+                let mut p = p.borrow_mut();
+                p.push(PaintedFrame { page: page_id, list: l.clone(), canvas: canvas.clone(), top });
+                if p.len() > 4 {
+                    p.remove(0);
+                }
+            });
+        }
+    }
+    lap("paint");
     let (mut links, mut words, mut nodes) = (vec![], vec![], vec![]);
     if let Some(r) = &root {
         collect_hits(&dom, base, r, &mut links, &mut words);
         collect_nodes(&dom, r, &mut nodes);
     }
-    Rendered { canvas, top: 0, height: h, list: list.filter(|_| opts.windowed), title, log, layout_dump, dom_html, links, words, nodes, base: base.to_string(), js: None, next_timer: None, anim: anim.clone(), animating, frame_dom: None }
+    if let (Some(k), Some(root)) = (key, root) {
+        LAYOUTS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.push(CachedLayout { key: k, sig, root, touched: applied.nodes.clone() });
+            if c.len() > 4 {
+                c.remove(0);
+            }
+        });
+    }
+    Rendered { canvas, top, height: h, list: list.filter(|_| opts.windowed), title, log, layout_dump, dom_html, links, words, nodes, base: base.to_string(), js: None, next_timer: None, anim: anim.clone(), animating, frame_dom: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -731,6 +892,117 @@ s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(
         let text = render(html, 400, 1.0).dom_html;
         let r = render_dom_text(html);
         assert_eq!(r, "0|0.2|0.5|0.5|1|1|block", "{text}");
+    }
+
+    #[test]
+    fn text_in_a_translucent_box_is_faded_once() {
+        let r = render("<body style=margin:0><div style='opacity:.5;font-size:60px;font-weight:bold;color:#000'>HHHH</div></body>", 400, 1.0);
+        let darkest = (0..60).flat_map(|y| (0..300).map(move |x| (x, y))).map(|(x, y)| dark_at(&r, x, y)).max().unwrap();
+        assert!((120..136).contains(&darkest), "black text at 50% over white is ~128, got {darkest}");
+    }
+
+    #[test]
+    fn transforms_translate_and_scale_about_the_centre() {
+        let page = |tf: &str| format!("<body style=margin:0><div style='width:50px;height:50px;background:#000;transform:{tf}'></div></body>");
+        let plain = render(&page("none"), 400, 1.0);
+        assert_eq!((dark_at(&plain, 25, 25), dark_at(&plain, 125, 25), dark_at(&plain, 70, 25)), (255, 0, 0));
+        let moved = render(&page("translate(100px, 0)"), 400, 1.0);
+        assert_eq!((dark_at(&moved, 25, 25), dark_at(&moved, 125, 25)), (0, 255));
+        let doubled = render(&page("scale(2)"), 400, 1.0); // 100px wide, centred on (25,25): -25..75
+        assert_eq!((dark_at(&doubled, 70, 25), dark_at(&doubled, 80, 25)), (255, 0));
+        let both = render(&page("translateX(10px) scale(.5)"), 400, 1.0); // 25px wide centred on (35,25)
+        assert_eq!((dark_at(&both, 25, 25), dark_at(&both, 5, 25), dark_at(&both, 55, 25)), (255, 0, 0));
+        let pct = render(&page("translate(100%, 0)"), 400, 1.0);
+        assert_eq!((dark_at(&pct, 25, 25), dark_at(&pct, 75, 25)), (0, 255));
+    }
+
+    #[test]
+    fn animated_transform_moves_between_frames() {
+        let fonts = FontSystem::load_system().expect("fonts");
+        let html = "<style>@keyframes s{from{transform:translateX(0)}to{transform:translateX(100px)}} body{margin:0} #b{width:20px;height:20px;background:#000;animation:s 1s linear forwards}</style><div id=b></div>";
+        let opts = RenderOptions { width: 300, height: 100, full_page: false, ..RenderOptions::default() };
+        let r = render_html(html, &Url::parse("https://site.test/").unwrap(), opts, &fonts);
+        let dom = r.frame_dom.clone().unwrap();
+        let at = |ms: f64, x: u32| {
+            crate::anim::lock(&r.anim).advance(ms);
+            dark_at(&render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone()), x, 10)
+        };
+        assert_eq!((at(0.0, 10), at(0.0, 60)), (255, 0));
+        assert_eq!((at(500.0, 10), at(500.0, 60)), (0, 255)); // box now spans 50..70
+        assert_eq!((at(1000.0, 110), at(1000.0, 60)), (255, 0));
+    }
+
+    /// Frames that reuse the previous layout must paint exactly what a fresh layout would.
+    #[test]
+    fn reused_layout_matches_a_full_relayout() {
+        let fonts = FontSystem::load_system().expect("fonts");
+        let html = "<style>@keyframes p{from{opacity:.2;transform:scale(1)}to{opacity:1;transform:translateX(40px) scale(1.2)}} @keyframes q{to{opacity:.3}}\
+ body{margin:8px;font:20px sans-serif} #a{width:120px;padding:10px;background:#246;color:#fff;animation:p 1s linear infinite alternate} em{animation:q 1s linear infinite alternate}</style>\
+<div id=a>Hello <b>bold</b> text</div><p>A <em>faded inline</em> run.</p>";
+        let opts = RenderOptions { width: 300, height: 200, full_page: false, ..RenderOptions::default() };
+        let r = render_html(html, &Url::parse("https://site.test/").unwrap(), opts, &fonts);
+        let dom = r.frame_dom.clone().unwrap();
+        let frame = |ms: f64| {
+            crate::anim::lock(&r.anim).advance(ms);
+            render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone()).canvas.data
+        };
+        let fresh = |ms: f64| {
+            LAYOUTS.with(|c| c.borrow_mut().clear());
+            frame(ms)
+        };
+        for ms in [100.0, 350.0, 700.0] {
+            let cached = frame(ms);
+            assert!(cached == fresh(ms), "frame at {ms}ms differs between reused and fresh layout");
+        }
+    }
+
+    /// A windowed, scrolled page repaints only the changed rows and still matches a full repaint.
+    #[test]
+    fn windowed_frames_repaint_only_dirty_bands_and_match_full_paint() {
+        let fonts = FontSystem::load_system().expect("fonts");
+        let filler: String = (0..120).map(|i| format!("<p>Paragraph number {i} with some filler text.</p>")).collect();
+        let html = format!("<style>@keyframes f{{from{{opacity:.1}}to{{opacity:1}}}} body{{margin:0}} .a{{height:40px;background:#c33;animation:f 1s linear infinite alternate}}</style><div class=a></div>{filler}<div class=a></div>{filler}");
+        for scroll in [0u32, 1500] {
+            let opts = RenderOptions { width: 300, height: 200, full_page: true, windowed: true, scroll, ..RenderOptions::default() };
+            let r = render_html(&html, &Url::parse("https://site.test/").unwrap(), opts, &fonts);
+            let dom = r.frame_dom.clone().unwrap();
+            let before = BAND_REPAINTS.with(|c| c.get());
+            let frame = |ms: f64| {
+                crate::anim::lock(&r.anim).advance(ms);
+                let f = render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone());
+                (f.top, f.canvas.data)
+            };
+            let fresh = |ms: f64| {
+                LAYOUTS.with(|c| c.borrow_mut().clear());
+                frame(ms)
+            };
+            for ms in [200.0, 400.0, 650.0] {
+                let inc = frame(ms);
+                assert!(inc == fresh(ms), "scroll {scroll}: frame at {ms}ms differs from a full paint");
+                // `fresh` replaced the cache entry without a previous paint, so rebuild the baseline
+                frame(ms + 1.0);
+            }
+            assert!(BAND_REPAINTS.with(|c| c.get()) > before, "scroll {scroll}: expected incremental repaints");
+        }
+    }
+
+    #[test]
+    fn opacity_and_transform_frames_skip_layout() {
+        let fonts = FontSystem::load_system().expect("fonts");
+        let opts = RenderOptions { width: 300, height: 200, full_page: false, ..RenderOptions::default() };
+        let run = |html: &str| {
+            let r = render_html(html, &Url::parse("https://site.test/").unwrap(), opts, &fonts);
+            let dom = r.frame_dom.clone().unwrap();
+            let before = REUSES.with(|c| c.get());
+            for ms in [50.0, 100.0, 150.0] {
+                crate::anim::lock(&r.anim).advance(ms);
+                render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone());
+            }
+            REUSES.with(|c| c.get()) - before
+        };
+        assert_eq!(run(FADE), 3, "opacity-only animation reuses the layout every frame");
+        let width = FADE.replace("opacity:0", "width:10px").replace("opacity:1", "width:90px");
+        assert_eq!(run(&width), 0, "animating width must relayout");
     }
 
     fn render_dom_text(html: &str) -> String {
@@ -864,7 +1136,8 @@ pub fn render_update(reply: crate::js::EventReply, base: &str, prev_log: Vec<Str
     if log.len() > 200 {
         log.drain(..log.len() - 200);
     }
-    let mut r = render_dom(reply.dom, &base, opts, fonts, title, log, &anim);
+    let key = layout_key(&anim, reply.rev);
+    let mut r = render_dom(reply.dom, &base, opts, fonts, title, log, &anim, Some(key));
     r.js = Some(js);
     r.next_timer = reply.next_timer;
     r.schedule_frames(None);
