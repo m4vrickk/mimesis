@@ -152,7 +152,7 @@
     closest(s) { for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (n.matches(s)) return n; return null; }
     getElementsByTagName(t) { return this.querySelectorAll(t); }
     getElementsByClassName(c) { return this.querySelectorAll('.' + c.trim().split(/\s+/).join('.')); }
-    getBoundingClientRect() { return { x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
+    getBoundingClientRect() { N('flush', String(now)); return { x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
     get clientWidth() { return 0; } get clientHeight() { return 0; }
     focus() {} blur() {} click() { this.dispatchEvent(new Event('click', { bubbles: true })); }
     append(...xs) { xs.forEach((x) => this.appendChild(typeof x === 'string' ? document.createTextNode(x) : x)); }
@@ -225,11 +225,12 @@
     if (best < 0) return false;
     const t = timers.splice(best, 1)[0];
     now = Math.max(now, live ? limit : t.at);
+    N('clock', String(now));
     if (t.rep) { t.at = now + t.rep; t.seq = seq++; timers.push(t); }
     try { if (typeof t.f === 'function') t.f(...t.a); } catch (e) { console.error('timer: ' + String(e)); }
     return true;
   };
-  g.__setClock = (ms) => { now = Math.max(now, ms); };
+  g.__setClock = (ms) => { now = Math.max(now, ms); N('clock', String(now)); };
   g.__nextDelay = () => (timers.length ? Math.max(0, Math.min(...timers.map((t) => t.at)) - now) : -1);
 
   const loc = N('location');

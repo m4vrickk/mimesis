@@ -1,3 +1,4 @@
+pub mod anim;
 pub mod css;
 pub mod dom;
 pub mod font;

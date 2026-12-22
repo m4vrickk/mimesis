@@ -85,7 +85,9 @@ enum Source {
     Target(String),
     Html { html: String, url: String },
     /// Deliver an input event to the page's live script context and re-render.
-    Event { js: crate::js::JsHandle, kind: EventKind, base: String, log: Vec<String>, url: String, follow: Option<String> },
+    Event { js: crate::js::JsHandle, kind: EventKind, base: String, log: Vec<String>, url: String, follow: Option<String>, anim: crate::anim::SharedAnim },
+    /// Next animation frame of a page without scripts.
+    Frame { dom: std::sync::Arc<crate::dom::Dom>, base: String, log: Vec<String>, url: String, anim: crate::anim::SharedAnim },
 }
 
 enum EventKind {
@@ -139,7 +141,11 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
             let (loaded, after) = match req.source {
                 Source::Target(t) => (Some(page::load_target(&t, &fonts, req.opts, req.reader)), After::default()),
                 Source::Html { html, url } => (Some(page::load_html(&html, &url, &fonts, req.opts)), After::default()),
-                Source::Event { js, kind, base, log, url, follow } => {
+                Source::Frame { dom, base, log, url, anim } => {
+                    let rendered = page::render_frame(&dom, &base, log, req.opts, &fonts, anim);
+                    (Some(Loaded { url, rendered }), After { update: true, ..After::default() })
+                }
+                Source::Event { js, kind, base, log, url, follow, anim } => {
                     let reply = match &kind {
                         EventKind::Click { node, x, y } => {
                             // a link tap only waits briefly for a cancelling handler
@@ -152,7 +158,7 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
                     };
                     match reply {
                         // nothing visible changed: skip layout and only reschedule
-                        Some(r) if matches!(kind, EventKind::Tick) && !r.changed && r.nav.is_none() => {
+                        Some(r) if matches!(kind, EventKind::Tick) && !r.changed && r.nav.is_none() && !crate::anim::lock(&anim).active => {
                             (None, After { update: true, next_timer: Some(r.next_timer), ..After::default() })
                         }
                         // navigating away anyway: rendering the old page again would just waste seconds
@@ -160,7 +166,7 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
                         Some(r) => {
                             let nav = r.nav.clone().and_then(|n| url::Url::parse(&base).ok().and_then(|b| b.join(&n).ok()).map(|u| u.to_string()));
                             let after = After { update: true, prevented: r.prevented, nav, follow, next_timer: None };
-                            let rendered = page::render_update(r, &base, log, js, req.opts, &fonts);
+                            let rendered = page::render_update(r, &base, log, js, req.opts, &fonts, anim);
                             (Some(Loaded { url, rendered }), after)
                         }
                         // the script thread is gone: behave as if the page had no scripts
@@ -1010,9 +1016,28 @@ impl App {
     }
 
     fn run_due_timers(&mut self) {
-        if self.next_wake().is_some_and(|t| t <= std::time::Instant::now()) {
-            self.send_event(EventKind::Tick, None);
+        if self.next_wake().is_none_or(|t| t > std::time::Instant::now()) {
+            return;
         }
+        if !self.send_event(EventKind::Tick, None) {
+            self.send_frame();
+        }
+    }
+
+    /// Render the next animation frame of a script-free page.
+    fn send_frame(&mut self) {
+        let id = self.browser.tab().id;
+        let url = self.browser.tab().url().to_string();
+        let Some(p) = self.pages.get(&id) else { return };
+        let (dom, base, log, anim) = {
+            let r = p.rendered.borrow();
+            let Some(dom) = r.frame_dom.clone() else { return };
+            (dom, r.base.clone(), r.log.clone(), r.anim.clone())
+        };
+        self.seq += 1;
+        self.pending.insert(id, self.seq);
+        let opts = self.page_opts(&url);
+        let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Frame { dom, base, log, url, anim }, opts, reader: false, user_agent: None, cached: true });
     }
 
     /// Hand an input event to the active page's script context (re-rendered on reply).
@@ -1021,13 +1046,13 @@ impl App {
         let url = self.browser.tab().url().to_string();
         let Some(p) = self.pages.get(&id) else { return false };
         let Some(js) = p.rendered.borrow().js.clone() else { return false };
-        let (base, log) = { let r = p.rendered.borrow(); (r.base.clone(), r.log.clone()) };
+        let (base, log, anim) = { let r = p.rendered.borrow(); (r.base.clone(), r.log.clone(), r.anim.clone()) };
         self.seq += 1;
         self.pending.insert(id, self.seq);
         let opts = self.page_opts(&url);
         // timer re-renders reuse downloaded images instead of fetching them every frame
         let cached = matches!(kind, EventKind::Tick);
-        let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Event { js, kind, base, log, url, follow }, opts, reader: false, user_agent: None, cached });
+        let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Event { js, kind, base, log, url, follow, anim }, opts, reader: false, user_agent: None, cached });
         true
     }
 
