@@ -182,6 +182,11 @@ fn copy_node(dom: &mut Dom, id: NodeId, deep: bool) -> NodeId {
     n
 }
 
+/// `document.createDocumentFragment()` makes an element with this reserved tag; inserting it moves its children.
+fn is_fragment(dom: &Dom, id: usize) -> bool {
+    dom.tag(id) == Some("#document-fragment")
+}
+
 fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let op = arg_str(args, 0, ctx)?;
     if matches!(op.as_str(), "setText" | "setInner" | "append" | "remove" | "insertBefore" | "setAttr" | "removeAttr") {
@@ -300,6 +305,7 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             "createEl" => s(dom.create_element(&a1s).to_string()),
             "createText" => s(dom.create_text(&a1s).to_string()),
             "nodeType" if valid(dom) => s(match dom.nodes[uid].data {
+                NodeData::Element(_) if is_fragment(dom, uid) => "11",
                 NodeData::Element(_) => "1",
                 NodeData::Text(_) => "3",
                 NodeData::Comment(_) => "8",
@@ -323,7 +329,14 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
                         p = dom.parent(x);
                     }
                     if !cyc {
-                        dom.append(uid, c as usize);
+                        if is_fragment(dom, c as usize) {
+                            // a fragment gives up its children and stays empty
+                            for ch in dom.children(c as usize).to_vec() {
+                                dom.append(uid, ch);
+                            }
+                        } else {
+                            dom.append(uid, c as usize);
+                        }
                     }
                 }
                 JsValue::undefined()
@@ -332,7 +345,14 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
                 let c = a2s.parse::<i64>().unwrap_or(-1);
                 let r = a3s.parse::<i64>().unwrap_or(-1);
                 if c >= 0 && (c as usize) < dom.nodes.len() {
-                    dom.insert_before(uid, c as usize, if r >= 0 { Some(r as usize) } else { None });
+                    let before = if r >= 0 { Some(r as usize) } else { None };
+                    if is_fragment(dom, c as usize) {
+                        for ch in dom.children(c as usize).to_vec() {
+                            dom.insert_before(uid, ch, before);
+                        }
+                    } else {
+                        dom.insert_before(uid, c as usize, before);
+                    }
                 }
                 JsValue::undefined()
             }
@@ -705,5 +725,47 @@ mod tests {
         let tick = js.tick().unwrap();
         assert!(tick.changed && tick.next_timer.is_none());
         assert_eq!(tick.dom.text_content(p), "fired");
+    }
+
+    fn probe(js: &str) -> String {
+        run(&format!("var o=document.getElementById('o');try{{o.textContent=JSON.stringify((()=>{{{js}}})())}}catch(e){{o.textContent='ERR '+e}}"))
+    }
+
+    #[test]
+    fn document_fragments_move_their_children() {
+        let r = probe("const h=document.createElement('div'),f=document.createDocumentFragment();f.appendChild(document.createElement('b'));f.appendChild(document.createElement('u'));h.appendChild(f);const g=document.createDocumentFragment();g.append(document.createElement('i'));h.insertBefore(g,h.firstChild);return [h.innerHTML,f.nodeType,f.childNodes.length,f.nodeName]");
+        assert_eq!(r, r##"["<i></i><b></b><u></u>",11,0,"#document-fragment"]"##);
+    }
+
+    #[test]
+    fn template_content_holds_parsed_children() {
+        let r = probe("const t=document.createElement('template');t.innerHTML='<p>x</p><p>y</p>';const c=t.content.cloneNode(true);return [t.content.nodeType,c.childNodes.length,t.childNodes.length,t.innerHTML]");
+        assert_eq!(r, r#"[11,2,0,"<p>x</p><p>y</p>"]"#);
+    }
+
+    #[test]
+    fn character_data_and_outer_html() {
+        let r = probe("const d=document.createElement('div');d.textContent='hello';const t=d.firstChild,tail=t.splitText(2);t.appendData('!');const p=document.createElement('div');p.innerHTML='<i>old</i>';p.firstChild.outerHTML='<b>new</b><u>x</u>';return [d.childNodes.length,t.data,tail.data,tail.length,p.innerHTML]");
+        assert_eq!(r, r#"[2,"he!","llo",3,"<b>new</b><u>x</u>"]"#);
+    }
+
+    #[test]
+    fn focus_tracks_the_active_element_and_fires_events() {
+        let r = probe("const e=document.createElement('input'),d=document.createElement('div');document.body.append(e,d);const ev=[];e.addEventListener('focus',()=>ev.push('focus'));e.addEventListener('blur',()=>ev.push('blur'));document.addEventListener('focusin',()=>ev.push('in'));e.focus();d.focus();const a=document.activeElement===e;e.blur();const b=document.activeElement===document.body;e.focus();e.remove();return [a,b,document.activeElement===document.body,ev]");
+        assert_eq!(r, r#"[true,true,true,["focus","in","blur","focus","in"]]"#);
+    }
+
+    #[test]
+    fn reflected_properties_write_attributes_and_form_data_reads_them() {
+        let r = probe("const f=document.createElement('form'),i=document.createElement('input');i.name='q';i.value='mimesis';i.disabled=false;f.appendChild(i);i.disabled=true;const hasAttr=i.hasAttribute('disabled');i.disabled=false;return [i.getAttribute('name'),hasAttr,i.hasAttribute('disabled'),new FormData(f).get('q')]");
+        assert_eq!(r, r#"["q",true,false,"mimesis"]"#);
+    }
+
+    #[test]
+    fn range_clones_extracts_and_surrounds_across_nodes() {
+        let r = probe("const d=document.createElement('div');d.innerHTML='<p>Hello <b>big</b> world</p><p>second</p>';const r=document.createRange();r.setStart(d.firstChild.firstChild,2);r.setEnd(d.lastChild.firstChild,3);const cl=[...r.cloneContents().childNodes].map(n=>n.outerHTML).join('');const s=r.toString();const before=d.innerHTML;const x=r.extractContents();return [cl,s,before===d.innerHTML,d.innerHTML,x.childNodes.length,r.collapsed]");
+        assert_eq!(r, r#"["<p>llo <b>big</b> world</p><p>sec</p>","llo big worldsec",false,"<p>He</p><p>ond</p>",2,true]"#);
+        let r = probe("const d=document.createElement('div');d.innerHTML='<i>a</i><i>b</i>';const r=document.createRange();r.selectNodeContents(d);const w=document.createElement('u');r.surroundContents(w);const q=document.createRange();q.setStart(d,1);q.setEnd(d,0);return [d.innerHTML,q.collapsed,r.commonAncestorContainer===d,r.compareBoundaryPoints(0,q)]");
+        assert_eq!(r, r#"["<u><i>a</i><i>b</i></u>",true,true,0]"#);
     }
 }
