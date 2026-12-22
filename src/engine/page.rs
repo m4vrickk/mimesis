@@ -55,6 +55,12 @@ impl Default for RenderOptions {
 }
 
 pub struct Rendered {
+    /// Animation and transition state, shared with the page's script context.
+    pub anim: crate::anim::SharedAnim,
+    /// Something is still animating: render another frame soon.
+    pub animating: bool,
+    /// Script-free animated pages keep their DOM so frames can be re-rendered without reloading.
+    pub frame_dom: Option<Arc<Dom>>,
     /// When the page's scripts next want to run.
     pub next_timer: Option<std::time::Instant>,
     /// The whole page, or for a windowed render the rows from `top`.
@@ -238,7 +244,7 @@ fn decode_image(bytes: &[u8]) -> Option<Arc<Image>> {
     Some(Arc::new(Image { w: img.width(), h: img.height(), rgba: img.into_raw() }))
 }
 
-fn collect_sheets(dom: &Dom, base: &Url, vp: (f32, f32), log: &mut Vec<String>) -> Vec<Stylesheet> {
+pub(crate) fn collect_sheets(dom: &Dom, base: &Url, vp: (f32, f32), log: &mut Vec<String>) -> Vec<Stylesheet> {
     let mut sheets = vec![];
     for n in dom.descendants(0) {
         let Some(el) = dom.element(n) else { continue };
@@ -461,17 +467,48 @@ pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &Font
     style::set_zoom(opts.zoom);
     let z = style::zoom();
     let vp = (opts.width as f32 / z, opts.height as f32 / z);
-    let (res, js) = crate::js::start_session(dom0, base, vp);
+    let anim = crate::anim::shared();
+    let (res, js) = crate::js::start_session(dom0, base, vp, anim.clone());
     log.extend(res.log);
     let dom0 = res.dom;
     let title = dom0.find_by_tag("title").map(|t| dom0.text_content(t).trim().to_string()).unwrap_or_default();
-    let mut r = render_dom(dom0, base, opts, fonts, title, log);
+    let spare = js.is_none().then(|| dom0.clone());
+    let mut r = render_dom(dom0, base, opts, fonts, title, log, &anim);
     r.js = js;
     r.next_timer = res.next_timer;
+    r.schedule_frames(spare);
     r
 }
 
-pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>) -> Rendered {
+impl Rendered {
+    /// While something animates the page wants a frame every ~16 ms (the app caps the rate).
+    fn schedule_frames(&mut self, spare: Option<Dom>) {
+        if !self.animating {
+            return;
+        }
+        if self.js.is_none() {
+            self.frame_dom = spare.map(Arc::new);
+        }
+        let next = std::time::Instant::now() + std::time::Duration::from_millis(16);
+        self.next_timer = Some(self.next_timer.map_or(next, |t| t.min(next)));
+    }
+}
+
+/// Re-render a script-free page at the next animation frame.
+pub fn render_frame(dom: &Arc<Dom>, base: &str, prev_log: Vec<String>, opts: RenderOptions, fonts: &FontSystem, anim: crate::anim::SharedAnim) -> Rendered {
+    let base = Url::parse(base).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+    {
+        let mut a = crate::anim::lock(&anim);
+        let now = a.wall_ms();
+        a.advance(now);
+    }
+    let title = dom.find_by_tag("title").map(|t| dom.text_content(t).trim().to_string()).unwrap_or_default();
+    let mut r = render_dom((**dom).clone(), &base, opts, fonts, title, prev_log, &anim);
+    r.schedule_frames(Some((**dom).clone()));
+    r
+}
+
+pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>, anim: &crate::anim::SharedAnim) -> Rendered {
     let mut opts = opts;
     fit_viewport_meta(&dom, &mut opts);
     let dom_html = if opts.dump_dom { dom.serialize(0, true) } else { String::new() };
@@ -483,7 +520,14 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
     inject_pseudo_elements(&mut dom, &author);
     prepare_for_layout(&mut dom);
     let ua = Stylesheet::parse(style::UA_CSS, css_vp);
-    let styles = style::compute_styles(&dom, &ua, &author, StyleCtx { viewport_w: vp.0, viewport_h: vp.1 });
+    let mut styles = style::compute_styles(&dom, &ua, &author, StyleCtx { viewport_w: vp.0, viewport_h: vp.1 });
+    let animating = {
+        let mut a = crate::anim::lock(anim);
+        let now = a.now;
+        a.flush(&dom, &styles, &author, now);
+        a.apply(&dom, &mut styles, &author);
+        a.active
+    };
 
     // images
     let mut res = Resources::default();
@@ -561,7 +605,7 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         collect_hits(&dom, base, r, &mut links, &mut words);
         collect_nodes(&dom, r, &mut nodes);
     }
-    Rendered { canvas, top: 0, height: h, list: list.filter(|_| opts.windowed), title, log, layout_dump, dom_html, links, words, nodes, base: base.to_string(), js: None, next_timer: None }
+    Rendered { canvas, top: 0, height: h, list: list.filter(|_| opts.windowed), title, log, layout_dump, dom_html, links, words, nodes, base: base.to_string(), js: None, next_timer: None, anim: anim.clone(), animating, frame_dom: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -636,6 +680,64 @@ mod tests {
         let fonts = FontSystem::load_system().expect("fonts");
         let opts = RenderOptions { width: w, height: 600, zoom, ..RenderOptions::default() };
         render_html(html, &Url::parse("https://site.test/dir/page.html").unwrap(), opts, &fonts)
+    }
+
+    fn dark_at(r: &Rendered, x: u32, y: u32) -> u8 {
+        255 - r.canvas.data[((y * r.canvas.w + x) * 4) as usize]
+    }
+
+    const FADE: &str = "<style>@keyframes f{from{opacity:0}to{opacity:1}} #b{width:100px;height:100px;background:#000;animation:f 1s linear infinite alternate}</style><div id=b></div>";
+
+    #[test]
+    fn script_free_animation_repaints_each_frame_without_reloading() {
+        let fonts = FontSystem::load_system().expect("fonts");
+        let base = Url::parse("https://site.test/").unwrap();
+        let opts = RenderOptions { width: 300, height: 200, full_page: false, ..RenderOptions::default() };
+        let r = render_html(FADE, &base, opts, &fonts);
+        assert!(r.animating && r.js.is_none());
+        assert!(r.next_timer.is_some(), "an animated page must ask for the next frame");
+        let dom = r.frame_dom.clone().expect("frame dom kept for re-rendering");
+        let at = |ms: f64| {
+            crate::anim::lock(&r.anim).advance(ms);
+            let f = render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone());
+            dark_at(&f, 50, 50)
+        };
+        let (a, b, c) = (at(100.0), at(500.0), at(900.0));
+        assert!(a < b && b < c, "opacity should rise over the first half-cycle: {a} {b} {c}");
+        assert!((b as i32 - 128).abs() < 10, "{b}");
+    }
+
+    #[test]
+    fn finished_animation_stops_requesting_frames() {
+        let fonts = FontSystem::load_system().expect("fonts");
+        let html = FADE.replace("infinite alternate", "forwards");
+        let opts = RenderOptions { width: 300, height: 200, full_page: false, ..RenderOptions::default() };
+        let r = render_html(&html, &Url::parse("https://site.test/").unwrap(), opts, &fonts);
+        let dom = r.frame_dom.clone().unwrap();
+        crate::anim::lock(&r.anim).advance(2000.0);
+        let f = render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone());
+        assert!(!f.animating && f.next_timer.is_none() && f.frame_dom.is_none());
+        assert_eq!(dark_at(&f, 50, 50), 255);
+    }
+
+    #[test]
+    fn scripts_read_animated_and_transitioning_values() {
+        let html = "<style>@keyframes f{from{opacity:0}to{opacity:1}} #a{animation:f 1s linear forwards} #t{opacity:0;transition:opacity 400ms linear} #t.on{opacity:1}</style>\
+<div id=a></div><div id=t></div><p id=o></p><script>\
+var w=ms=>new Promise(r=>setTimeout(r,ms));var a=document.getElementById('a'),t=document.getElementById('t');\
+(async()=>{var s=[];t.getBoundingClientRect();s.push(getComputedStyle(a).opacity);t.className='on';await w(200);\
+s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(t).getPropertyValue('opacity'));await w(800);\
+s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(t).display);document.getElementById('o').textContent=s.join('|')})();</script>";
+        let text = render(html, 400, 1.0).dom_html;
+        let r = render_dom_text(html);
+        assert_eq!(r, "0|0.2|0.5|0.5|1|1|block", "{text}");
+    }
+
+    fn render_dom_text(html: &str) -> String {
+        let dom = crate::html::parse(html);
+        let res = crate::js::run_scripts(dom, &Url::parse("https://site.test/").unwrap(), (800.0, 600.0));
+        let o = res.dom.find_by_id("o").unwrap();
+        res.dom.text_content(o)
     }
 
     #[test]
@@ -754,7 +856,7 @@ pub fn load_html(html: &str, shown_url: &str, fonts: &FontSystem, opts: RenderOp
 }
 
 /// Re-render after a script session changed the DOM (click, typing, timers). Keeps the session alive.
-pub fn render_update(reply: crate::js::EventReply, base: &str, prev_log: Vec<String>, js: crate::js::JsHandle, opts: RenderOptions, fonts: &FontSystem) -> Rendered {
+pub fn render_update(reply: crate::js::EventReply, base: &str, prev_log: Vec<String>, js: crate::js::JsHandle, opts: RenderOptions, fonts: &FontSystem, anim: crate::anim::SharedAnim) -> Rendered {
     let base = Url::parse(base).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
     let title = reply.dom.find_by_tag("title").map(|t| reply.dom.text_content(t).trim().to_string()).unwrap_or_default();
     let mut log = prev_log;
@@ -762,8 +864,9 @@ pub fn render_update(reply: crate::js::EventReply, base: &str, prev_log: Vec<Str
     if log.len() > 200 {
         log.drain(..log.len() - 200);
     }
-    let mut r = render_dom(reply.dom, &base, opts, fonts, title, log);
+    let mut r = render_dom(reply.dom, &base, opts, fonts, title, log, &anim);
     r.js = Some(js);
     r.next_timer = reply.next_timer;
+    r.schedule_frames(None);
     r
 }

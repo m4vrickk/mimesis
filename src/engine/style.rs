@@ -230,6 +230,8 @@ pub struct ComputedStyle {
     pub order: i32,
 
     pub custom: Rc<HashMap<String, String>>,
+    /// `animation-*` and `transition-*` declarations (see anim.rs)
+    pub motion: crate::anim::Motion,
 }
 
 impl Default for ComputedStyle {
@@ -291,6 +293,7 @@ impl Default for ComputedStyle {
             column_gap: Length::Px(0.0),
             order: 0,
             custom: Rc::new(HashMap::new()),
+            motion: Default::default(),
         }
     }
 }
@@ -822,6 +825,9 @@ fn apply_property(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str,
         return;
     }
 
+    if style.motion.apply(name, v) {
+        return;
+    }
     match name {
         "display" => {
             style.is_grid = lv == "grid" || lv == "inline-grid";

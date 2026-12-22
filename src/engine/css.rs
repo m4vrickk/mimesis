@@ -140,6 +140,8 @@ pub struct Stylesheet {
     pub rules: Vec<Rule>,
     /// URLs from `@import` rules, in order (resolved by the loader).
     pub imports: Vec<String>,
+    /// `@keyframes name { ... }`, offsets sorted ascending
+    pub keyframes: std::collections::HashMap<String, Vec<crate::anim::Keyframe>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +280,29 @@ impl Stylesheet {
     }
 }
 
+fn parse_keyframes(body: &str) -> Vec<crate::anim::Keyframe> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < body.len() {
+        let Some(open) = body[i..].find('{').map(|o| o + i) else { break };
+        let close = find_block_end(body, open).min(body.len());
+        let decls: Vec<(String, String)> = parse_declarations(&body[open + 1..close]).into_iter().map(|d| (d.name, d.value)).collect();
+        for sel in body[i..open].split(',') {
+            let offset = match sel.trim().to_ascii_lowercase().as_str() {
+                "from" => Some(0.0),
+                "to" => Some(1.0),
+                s => s.strip_suffix('%').and_then(|p| p.trim().parse::<f32>().ok()).map(|p| p / 100.0).filter(|p| (0.0..=1.0).contains(p)),
+            };
+            if let Some(offset) = offset {
+                out.push(crate::anim::Keyframe { offset, decls: decls.clone() });
+            }
+        }
+        i = close + 1;
+    }
+    out.sort_by(|a, b| a.offset.total_cmp(&b.offset)); // stable: later duplicates stay later
+    out
+}
+
 fn parse_rules(src: &str, vp: (f32, f32), sheet: &mut Stylesheet) {
     let mut i = 0;
     while i < src.len() {
@@ -323,7 +348,13 @@ fn parse_rules(src: &str, vp: (f32, f32), sheet: &mut Stylesheet) {
                 }
                 "layer" | "document" | "scope" => parse_rules(body, vp, sheet),
                 "container" => parse_rules(body, vp, sheet), // no container queries: assume the wide form
-                _ => {} // @font-face, @keyframes, @page, @container … ignored for now
+                "keyframes" | "-webkit-keyframes" => {
+                    let name = cond.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+                    if !name.is_empty() {
+                        sheet.keyframes.insert(name, parse_keyframes(body));
+                    }
+                }
+                _ => {} // @font-face, @page, @container … ignored for now
             }
         } else {
             let (own, nested) = split_nested(body);

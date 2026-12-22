@@ -362,7 +362,12 @@
   // ---------- observers that fire once so lazy loaders do not wait forever ----------
   g.IntersectionObserver = class IntersectionObserver { constructor(cb) { this.cb = cb; this.root = null; this.rootMargin = '0px'; this.thresholds = [0]; } observe(el) { const cb = this.cb; g.setTimeout(() => { try { cb([{ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: el.getBoundingClientRect(), intersectionRect: el.getBoundingClientRect(), rootBounds: null, time: g.performance.now() }], this); } catch (e) { N('log', 'error', String(e)); } }, 0); } unobserve() {} disconnect() {} takeRecords() { return []; } };
   g.ResizeObserver = class ResizeObserver { constructor(cb) { this.cb = cb; } observe(el) { const cb = this.cb; g.setTimeout(() => { try { cb([{ target: el, contentRect: el.getBoundingClientRect(), borderBoxSize: [{ inlineSize: 0, blockSize: 0 }], contentBoxSize: [{ inlineSize: 0, blockSize: 0 }] }], this); } catch (e) {} }, 0); } unobserve() {} disconnect() {} };
-  g.getComputedStyle = (el) => { const s = el.style; return new Proxy({}, { get(_, p) { if (p === 'getPropertyValue') return (k) => s.getPropertyValue(k) || (k === 'display' ? 'block' : k === 'visibility' ? 'visible' : ''); if (p === 'display') return s.display || 'block'; if (p === 'visibility') return s.visibility || 'visible'; if (p === 'position') return s.position || 'static'; if (p === 'opacity') return s.opacity || '1'; if (typeof p === 'string') return s[p] || ''; return undefined; } }); };
+  g.getComputedStyle = (el) => {
+    const s = el.style;
+    const fromEngine = (k) => { const v = N('computed', el.__id, k, String(g.performance.now())); return v === null ? undefined : v; };
+    const get = (k) => { const v = fromEngine(k); if (v !== undefined) return v; const i = s.getPropertyValue(k); return i || (k === 'display' ? 'block' : k === 'visibility' ? 'visible' : k === 'position' ? 'static' : k === 'opacity' ? '1' : ''); };
+    return new Proxy({}, { get(_, p) { if (p === 'getPropertyValue') return get; if (typeof p === 'string') return get(p.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())); return undefined; } });
+  };
   // window-level unhandled errors are logged, not fatal
   g.__onerr = (e) => { N('log', 'error', String(e && e.stack || e)); };
 })(globalThis);

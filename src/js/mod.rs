@@ -5,6 +5,7 @@
 //! console, location, ...) on top of it.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +15,9 @@ use url::Url;
 use crate::storage;
 
 use crate::dom::{Dom, NodeData, NodeId, DOCUMENT};
+use crate::anim::{self, SharedAnim, Val};
+use crate::css::Stylesheet;
+use crate::style::{ComputedStyle, Display, Length, Position, Styles};
 use crate::{css, html, net};
 
 struct Host {
@@ -26,6 +30,97 @@ struct Host {
     vh: f32,
     /// `location.href = ...` / `location.assign(...)` from a script
     pending_nav: Option<String>,
+    /// Animation state shared with the renderer.
+    anim: SharedAnim,
+    /// Page clock as last reported by the script runtime.
+    clock: f64,
+    /// Page time of the first DOM mutation since styles were last registered: when a transition starts.
+    change_at: Option<f64>,
+    /// Bumped by every DOM mutation; keys the style caches below (`gen` is reserved in 2024).
+    rev: u64,
+    sheet_sig: (u64, String),
+    sheets: Rc<Vec<Stylesheet>>,
+    ua: Option<Rc<Stylesheet>>,
+    styles: Option<(u64, Rc<Styles>)>,
+}
+
+/// Which stylesheets does the page have right now? (inline text and link targets)
+fn sheet_signature(dom: &Dom) -> String {
+    let mut sig = String::new();
+    for n in dom.descendants(0) {
+        let Some(el) = dom.element(n) else { continue };
+        match el.tag.as_str() {
+            "style" => sig.push_str(&dom.text_content(n)),
+            "link" if el.attr("rel").is_some_and(|r| r.eq_ignore_ascii_case("stylesheet")) => sig.push_str(el.attr("href").unwrap_or("")),
+            _ => continue,
+        }
+        sig.push('\u{1}');
+    }
+    sig
+}
+
+/// Cascade for the script's DOM (cached until the DOM changes), registered with the animator at `now`.
+fn script_styles(h: &mut Host, now: f64) -> (Rc<Styles>, Rc<Vec<Stylesheet>>) {
+    if h.sheet_sig.0 != h.rev {
+        let sig = sheet_signature(&h.dom);
+        if sig != h.sheet_sig.1 {
+            let base = Url::parse(&h.location).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+            h.sheets = Rc::new(crate::page::collect_sheets(&h.dom, &base, (h.vw, h.vh), &mut vec![]));
+            h.styles = None;
+        }
+        h.sheet_sig = (h.rev, sig);
+    }
+    if h.styles.as_ref().map(|s| s.0) != Some(h.rev) {
+        let vp = (h.vw, h.vh);
+        let ua = h.ua.get_or_insert_with(|| Rc::new(Stylesheet::parse(crate::style::UA_CSS, vp))).clone();
+        let st = crate::style::compute_styles(&h.dom, &ua, &h.sheets, crate::style::StyleCtx { viewport_w: vp.0, viewport_h: vp.1 });
+        h.styles = Some((h.rev, Rc::new(st)));
+    }
+    let styles = h.styles.as_ref().unwrap().1.clone();
+    {
+        let mut a = anim::lock(&h.anim);
+        // register the change when it happened, then bring the animator up to `now`
+        if let Some(t) = h.change_at.take() {
+            a.flush(&h.dom, &styles, &h.sheets, t.min(now));
+        }
+        a.flush(&h.dom, &styles, &h.sheets, now);
+    }
+    (styles, h.sheets.clone())
+}
+
+fn computed_value(s: &ComputedStyle, prop: &str) -> Option<String> {
+    let len = |l: Length| match l {
+        Length::Px(p) => anim::format_val(Val::Px(p)),
+        _ => "auto".to_string(),
+    };
+    Some(match prop {
+        "display" => match s.display {
+            Display::None => "none",
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::InlineBlock => "inline-block",
+            Display::Flex => "flex",
+            Display::InlineFlex => "inline-flex",
+            Display::ListItem => "list-item",
+        }
+        .into(),
+        "position" => match s.position {
+            Position::Static => "static",
+            Position::Relative => "relative",
+            Position::Absolute => "absolute",
+            Position::Fixed => "fixed",
+        }
+        .into(),
+        "visibility" => if s.visible { "visible" } else { "hidden" }.into(),
+        "opacity" => anim::format_val(Val::Num(s.opacity)),
+        "color" => anim::format_val(Val::Color(s.color)),
+        "background-color" => anim::format_val(Val::Color(s.background_color)),
+        "width" => len(s.width),
+        "height" => len(s.height),
+        "font-size" => anim::format_val(Val::Px(s.font_size)),
+        "font-weight" => s.font_weight.to_string(),
+        _ => return None,
+    })
 }
 
 thread_local! {
@@ -89,9 +184,38 @@ fn copy_node(dom: &mut Dom, id: NodeId, deep: bool) -> NodeId {
 fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let op = arg_str(args, 0, ctx)?;
     if matches!(op.as_str(), "setText" | "setInner" | "append" | "remove" | "insertBefore" | "setAttr" | "removeAttr") {
-        with_host(|h| h.dirty = true);
+        with_host(|h| {
+            h.dirty = true;
+            h.rev += 1;
+            h.change_at.get_or_insert(h.clock);
+        });
     }
     match op.as_str() {
+        "clock" => {
+            let now: f64 = arg_str(args, 1, ctx)?.parse().unwrap_or(0.0);
+            with_host(|h| h.clock = now);
+            return Ok(JsValue::undefined());
+        }
+        "flush" => {
+            // a style read: start transitions from the values on screen right now
+            let now: f64 = arg_str(args, 1, ctx)?.parse().unwrap_or(0.0);
+            with_host(|h| script_styles(h, now));
+            return Ok(JsValue::undefined());
+        }
+        "computed" => {
+            let id = arg_id(args, 1, ctx)? as usize;
+            let prop = arg_str(args, 2, ctx)?;
+            let now: f64 = arg_str(args, 3, ctx)?.parse().unwrap_or(0.0);
+            return Ok(with_host(|h| {
+                if id >= h.dom.nodes.len() || h.dom.element(id).is_none() {
+                    return JsValue::null();
+                }
+                let (styles, sheets) = script_styles(h, now);
+                let Some(style) = styles.get(id) else { return JsValue::null() };
+                let eff = anim::lock(&h.anim).effective(id, style, &sheets);
+                computed_value(&eff, &prop).map_or(JsValue::null(), s)
+            }));
+        }
         "location" => return Ok(s(with_host(|h| h.location.clone()))),
         "ua" => return Ok(s(net::user_agent())),
         "vw" => return Ok(s(with_host(|h| h.vw.to_string()))),
@@ -377,12 +501,12 @@ fn eval(ctx: &mut Context, name: &str, code: &str) -> Option<String> {
 
 /// Install the host for this thread, run every script and fire the load events.
 /// Returns `None` when the page has no scripts (nothing is installed then).
-fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, sources: &[(String, String)]) -> Option<Context> {
+fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, sources: &[(String, String)], anim: SharedAnim) -> Option<Context> {
     if sources.is_empty() {
         return None;
     }
     let dom = dom.take()?;
-    HOST.with(|h| *h.borrow_mut() = Some(Host { dirty: false, dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
+    HOST.with(|h| *h.borrow_mut() = Some(Host { clock: 0.0, change_at: None, rev: 0, sheet_sig: (u64::MAX, String::new()), sheets: Rc::new(vec![]), ua: None, styles: None, anim: anim.clone(), dirty: false, dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
     let mut ctx = Context::default();
     let _ = ctx.register_global_callable(js_string!("__native"), 1, NativeFunction::from_fn_ptr(native));
     eval(&mut ctx, "prelude", include_str!("prelude.js"));
@@ -394,6 +518,8 @@ fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, so
     eval(&mut ctx, "lifecycle", "__fire('DOMContentLoaded'); __fire('load');");
     let _ = ctx.run_jobs();
     run_timers(&mut ctx, 2000.0, false, 500);
+    let now = number(&mut ctx, "__now()");
+    anim::lock(&anim).advance(now);
     Some(ctx)
 }
 
@@ -427,10 +553,11 @@ fn snapshot() -> (Dom, Vec<String>) {
 
 /// Run all `<script>` elements once and drop the context (CLI and tests).
 pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
+    let anim = anim::shared();
     let mut log = vec![];
     let sources = gather_sources(&dom, base, &mut log);
     let mut slot = Some(dom);
-    match boot(&mut slot, base, vp, log, &sources) {
+    match boot(&mut slot, base, vp, log, &sources, anim) {
         Some(mut ctx) => {
             let next_timer = next_timer(&mut ctx);
             drop(ctx);
@@ -443,7 +570,7 @@ pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
 
 /// Like `run_scripts`, but keeps the context alive on its own thread so input events can be
 /// delivered later. Pages without scripts get no session.
-pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Option<JsHandle>) {
+pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32), anim: SharedAnim) -> (ScriptResult, Option<JsHandle>) {
     let mut log = vec![];
     let sources = gather_sources(&dom, base, &mut log);
     if sources.is_empty() {
@@ -455,7 +582,7 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Opt
     let base = base.clone();
     let spawned = thread::Builder::new().name("mimesis-js".into()).stack_size(32 << 20).spawn(move || {
         let mut slot = Some(dom);
-        let Some(mut ctx) = boot(&mut slot, &base, vp, log, &sources) else { return };
+        let Some(mut ctx) = boot(&mut slot, &base, vp, log, &sources, anim.clone()) else { return };
         let (dom, log) = snapshot();
         if init_tx.send(ScriptResult { dom, log, next_timer: next_timer(&mut ctx) }).is_err() {
             return;
@@ -465,6 +592,7 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Opt
         while let Ok(cmd) = rx.recv() {
             let clock = offset + origin.elapsed().as_secs_f64() * 1000.0;
             eval(&mut ctx, "clock", &format!("__setClock({clock})"));
+            anim::lock(&anim).advance(clock);
             with_host(|h| h.dirty = false);
             let (reply, code) = match cmd {
                 JsCmd::Event { node, ty, detail, reply } => (reply, format!("__dispatch({}, {}, {})", node, json_escape(&ty), json_escape(&detail))),
@@ -563,7 +691,7 @@ mod tests {
     fn live_timers_follow_the_real_clock() {
         let html = "<p id=o>0</p><script>var o=document.getElementById('o');o.addEventListener('click',()=>setTimeout(()=>o.textContent='fired',2500));</script>";
         let base = Url::parse("https://example.com/").unwrap();
-        let (r, js) = start_session(crate::html::parse(html), &base, (800.0, 600.0));
+        let (r, js) = start_session(crate::html::parse(html), &base, (800.0, 600.0), anim::shared());
         let js = js.unwrap();
         let p = r.dom.find_by_id("o").unwrap();
         let click = js.event(p as i64, "click", "{}", Duration::from_secs(5)).unwrap();

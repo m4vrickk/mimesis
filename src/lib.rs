@@ -9,7 +9,7 @@ pub mod storage;
 
 // Flat paths (`mimesis::page`, `crate::dom`, ...) stay valid.
 pub use app::{about, browser, features, inspect, omnibox, reader, ui};
-pub use engine::{css, dom, font, html, layout, page, paint, style};
+pub use engine::{anim, css, dom, font, html, layout, page, paint, style};
 #[cfg(any(feature = "desktop", feature = "android"))]
 pub use platform::android_insets;
 #[cfg(all(feature = "android", target_os = "android"))]
