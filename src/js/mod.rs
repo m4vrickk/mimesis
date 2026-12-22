@@ -413,6 +413,8 @@ pub struct ScriptResult {
     pub log: Vec<String>,
     /// When the page next wants to run a timer or animation frame.
     pub next_timer: Option<Instant>,
+    /// DOM revision: the same revision means an identical tree.
+    pub rev: u64,
 }
 
 /// What a page script did in response to an input event.
@@ -426,6 +428,7 @@ pub struct EventReply {
     /// The DOM was mutated while handling this command.
     pub changed: bool,
     pub next_timer: Option<Instant>,
+    pub rev: u64,
 }
 
 pub enum JsCmd {
@@ -563,9 +566,9 @@ pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
             let next_timer = next_timer(&mut ctx);
             drop(ctx);
             let host = HOST.with(|h| h.borrow_mut().take()).unwrap();
-            ScriptResult { dom: host.dom, log: host.log, next_timer }
+            ScriptResult { dom: host.dom, log: host.log, next_timer, rev: host.rev }
         }
-        None => ScriptResult { dom: slot.unwrap_or_else(Dom::new), log: vec![], next_timer: None },
+        None => ScriptResult { dom: slot.unwrap_or_else(Dom::new), log: vec![], next_timer: None, rev: 0 },
     }
 }
 
@@ -575,7 +578,7 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32), anim: SharedAnim) -> 
     let mut log = vec![];
     let sources = gather_sources(&dom, base, &mut log);
     if sources.is_empty() {
-        return (ScriptResult { dom, log, next_timer: None }, None);
+        return (ScriptResult { dom, log, next_timer: None, rev: 0 }, None);
     }
     let fallback = dom.clone();
     let (init_tx, init_rx) = channel::<ScriptResult>();
@@ -585,7 +588,7 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32), anim: SharedAnim) -> 
         let mut slot = Some(dom);
         let Some(mut ctx) = boot(&mut slot, &base, vp, log, &sources, anim.clone()) else { return };
         let (dom, log) = snapshot();
-        if init_tx.send(ScriptResult { dom, log, next_timer: next_timer(&mut ctx) }).is_err() {
+        if init_tx.send(ScriptResult { dom, log, next_timer: next_timer(&mut ctx), rev: with_host(|h| h.rev) }).is_err() {
             return;
         }
         // Page time continues from where the load fast-forward stopped, at real speed.
@@ -611,15 +614,15 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32), anim: SharedAnim) -> 
             storage::flush();
             let changed = with_host(|h| std::mem::take(&mut h.dirty));
             let next_timer = next_timer(&mut ctx);
-            let _ = reply.send(EventReply { dom, log, prevented, nav, changed, next_timer });
+            let _ = reply.send(EventReply { dom, log, prevented, nav, changed, next_timer, rev: with_host(|h| h.rev) });
         }
     });
     if spawned.is_err() {
-        return (ScriptResult { dom: fallback, log: vec!["js thread failed".into()], next_timer: None }, None);
+        return (ScriptResult { dom: fallback, log: vec!["js thread failed".into()], next_timer: None, rev: 0 }, None);
     }
     match init_rx.recv() {
         Ok(r) => (r, Some(JsHandle(tx))),
-        Err(_) => (ScriptResult { dom: fallback, log: vec!["js session crashed during load".into()], next_timer: None }, None),
+        Err(_) => (ScriptResult { dom: fallback, log: vec!["js session crashed during load".into()], next_timer: None, rev: 0 }, None),
     }
 }
 

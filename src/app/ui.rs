@@ -739,7 +739,7 @@ impl App {
 
     fn page_opts(&self, url: &str) -> RenderOptions {
         let site = self.site_for(url);
-        RenderOptions { width: self.w.max(64), height: self.viewport_h() as u32, full_page: true, windowed: true, dump_layout: false, dump_dom: false, zoom: self.scale * site.zoom, site_zoom: site.zoom }
+        RenderOptions { width: self.w.max(64), height: self.viewport_h() as u32, full_page: true, windowed: true, dump_layout: false, dump_dom: false, zoom: self.scale * site.zoom, site_zoom: site.zoom, scroll: 0 }
     }
 
     fn load_active(&mut self) {
@@ -1036,7 +1036,7 @@ impl App {
         };
         self.seq += 1;
         self.pending.insert(id, self.seq);
-        let opts = self.page_opts(&url);
+        let opts = RenderOptions { scroll: self.browser.tab().scroll.max(0.0) as u32, ..self.page_opts(&url) };
         let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Frame { dom, base, log, url, anim }, opts, reader: false, user_agent: None, cached: true });
     }
 
@@ -1049,7 +1049,7 @@ impl App {
         let (base, log, anim) = { let r = p.rendered.borrow(); (r.base.clone(), r.log.clone(), r.anim.clone()) };
         self.seq += 1;
         self.pending.insert(id, self.seq);
-        let opts = self.page_opts(&url);
+        let opts = RenderOptions { scroll: self.browser.tab().scroll.max(0.0) as u32, ..self.page_opts(&url) };
         // timer re-renders reuse downloaded images instead of fetching them every frame
         let cached = matches!(kind, EventKind::Tick);
         let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Event { js, kind, base, log, url, follow, anim }, opts, reader: false, user_agent: None, cached });
