@@ -55,6 +55,8 @@ impl Default for RenderOptions {
 }
 
 pub struct Rendered {
+    /// When the page's scripts next want to run.
+    pub next_timer: Option<std::time::Instant>,
     /// The whole page, or for a windowed render the rows from `top`.
     pub canvas: Canvas,
     pub top: u32,
@@ -465,6 +467,7 @@ pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &Font
     let title = dom0.find_by_tag("title").map(|t| dom0.text_content(t).trim().to_string()).unwrap_or_default();
     let mut r = render_dom(dom0, base, opts, fonts, title, log);
     r.js = js;
+    r.next_timer = res.next_timer;
     r
 }
 
@@ -558,7 +561,7 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
         collect_hits(&dom, base, r, &mut links, &mut words);
         collect_nodes(&dom, r, &mut nodes);
     }
-    Rendered { canvas, top: 0, height: h, list: list.filter(|_| opts.windowed), title, log, layout_dump, dom_html, links, words, nodes, base: base.to_string(), js: None }
+    Rendered { canvas, top: 0, height: h, list: list.filter(|_| opts.windowed), title, log, layout_dump, dom_html, links, words, nodes, base: base.to_string(), js: None, next_timer: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -761,5 +764,6 @@ pub fn render_update(reply: crate::js::EventReply, base: &str, prev_log: Vec<Str
     }
     let mut r = render_dom(reply.dom, &base, opts, fonts, title, log);
     r.js = Some(js);
+    r.next_timer = reply.next_timer;
     r
 }

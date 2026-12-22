@@ -17,23 +17,51 @@
 
   class EventTarget {
     constructor() { Object.defineProperty(this, '__l', { value: {}, enumerable: false }); }
-    addEventListener(t, f) { (this.__l[t] = this.__l[t] || []).push(f); }
-    removeEventListener(t, f) { this.__l[t] = (this.__l[t] || []).filter((x) => x !== f); }
+    addEventListener(t, f, o) {
+      if (!f) return;
+      const capture = o === true || !!(o && o.capture);
+      const l = (this.__l[t] = this.__l[t] || []);
+      if (!l.some((x) => x.f === f && x.capture === capture)) l.push({ f, capture, once: !!(o && o.once) });
+    }
+    removeEventListener(t, f, o) {
+      const capture = o === true || !!(o && o.capture);
+      const l = this.__l[t] || [], i = l.findIndex((x) => x.f === f && x.capture === capture);
+      if (i >= 0) { l[i].removed = true; l.splice(i, 1); }
+    }
+    // capture (root to target), then target, then bubble (target to root)
     dispatchEvent(ev) {
-      ev.target = ev.target || this; ev.currentTarget = this;
-      for (const f of (this.__l[ev.type] || []).slice()) { try { f.call(this, ev); } catch (e) { console.error(String(e)); } }
-      const h = this['on' + ev.type]; if (typeof h === 'function') { try { h.call(this, ev); } catch (e) { console.error(String(e)); } }
-      if (ev.bubbles && !ev.__stop) {
-        const up = this.parentNode || (this.nodeType === 1 ? g.document : null);
-        if (up) up.dispatchEvent(ev); else if (this === g.document && g.__wl) g.dispatchEvent(ev);
+      ev.target = ev.target || this;
+      const path = [this];
+      for (let n = this; n && n !== g.__wl;) {
+        n = n === g.document ? g.__wl : (n.parentNode || (n.nodeType === 1 ? g.document : null));
+        if (n) path.push(n);
       }
+      for (let i = path.length - 1; i > 0 && !ev.__stop; i--) invoke(path[i], ev, true);
+      if (!ev.__stop) invoke(this, ev, true);
+      if (!ev.__stopNow) invoke(this, ev, false);
+      for (let i = 1; ev.bubbles && i < path.length && !ev.__stop; i++) invoke(path[i], ev, false);
+      ev.currentTarget = null;
       return !ev.defaultPrevented;
     }
+  }
+  function invoke(node, ev, capture) {
+    const self = node === g.__wl ? g : node;
+    ev.currentTarget = self;
+    const call = (f) => { try { if (typeof f === 'function') f.call(self, ev); else f.handleEvent(ev); } catch (e) { console.error(String(e)); } };
+    for (const x of (node.__l[ev.type] || []).slice()) {
+      if (ev.__stopNow) return;
+      if (x.removed || x.capture !== capture) continue;
+      if (x.once) node.removeEventListener(ev.type, x.f, x.capture);
+      call(x.f);
+    }
+    const h = self['on' + ev.type];
+    if (!capture && !ev.__stopNow && typeof h === 'function') call(h);
   }
   class Event {
     constructor(type, init) { this.type = type; this.bubbles = !!(init && init.bubbles); this.cancelable = !!(init && init.cancelable); this.defaultPrevented = false; }
     preventDefault() { this.defaultPrevented = true; }
     stopPropagation() { this.__stop = true; }
+    stopImmediatePropagation() { this.__stop = this.__stopNow = true; }
   }
   class CustomEvent extends Event { constructor(t, i) { super(t, i); this.detail = i && i.detail; } }
 
@@ -159,26 +187,50 @@
   const logger = (lvl) => (...a) => N('log', lvl, a.map((x) => { try { return (x instanceof Error ? (x.stack || String(x)) : typeof x === 'object' ? JSON.stringify(x) : String(x)); } catch (e) { return String(x); } }).join(' '));
   g.console = { log: logger('log'), info: logger('info'), warn: logger('warn'), error: logger('error'), debug: logger('debug'), trace() {}, group() {}, groupEnd() {}, time() {}, timeEnd() {}, assert() {}, table: logger('log'), dir: logger('log') };
 
-  // timers: run to completion after load, ordered by (time, seq)
+  // Timers. Rust runs one at a time (`__runOne`) so promise jobs drain between tasks.
   const timers = []; let seq = 0, tid = 0, now = 0;
-  g.setTimeout = (f, ms, ...a) => { const id = ++tid; timers.push({ id, at: now + (+ms || 0), seq: seq++, f, a, rep: 0 }); return id; };
-  g.setInterval = (f, ms, ...a) => { const id = ++tid; timers.push({ id, at: now + Math.max(1, +ms || 0), seq: seq++, f, a, rep: Math.max(1, +ms || 0) }); return id; };
+  const addTimer = (f, ms, a, rep) => { const id = ++tid; timers.push({ id, at: now + Math.max(rep ? 1 : 0, +ms || 0), seq: seq++, f, a, rep }); return id; };
+  g.setTimeout = (f, ms, ...a) => addTimer(f, ms, a, 0);
+  g.setInterval = (f, ms, ...a) => addTimer(f, ms, a, Math.max(1, +ms || 0));
   g.clearTimeout = g.clearInterval = (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); };
-  g.requestAnimationFrame = (f) => g.setTimeout(() => f(now), 16);
-  g.cancelAnimationFrame = g.clearTimeout;
-  g.queueMicrotask = (f) => Promise.resolve().then(f);
-  g.__runTimers = (limitMs, maxRuns) => {
-    let runs = 0;
-    while (timers.length && runs < maxRuns) {
-      timers.sort((a, b) => a.at - b.at || a.seq - b.seq);
-      const t = timers[0];
-      if (t.at > limitMs) break;
-      timers.shift(); now = t.at; runs++;
-      if (t.rep) { t.at = now + t.rep; t.seq = seq++; timers.push(t); }
-      try { t.f(...t.a); } catch (e) { console.error('timer: ' + String(e)); }
+  // Animation frames: every callback queued before a frame shares that frame's timestamp.
+  const frames = new Map(); let rafId = 0, framePending = false;
+  const runFrame = () => {
+    framePending = false;
+    const ids = [...frames.keys()], stamp = now;
+    for (const id of ids) {
+      const f = frames.get(id);
+      if (!f) continue; // cancelled by an earlier callback of this frame
+      frames.delete(id);
+      try { f(stamp); } catch (e) { console.error('raf: ' + String(e)); }
     }
-    return runs;
   };
+  g.requestAnimationFrame = (f) => {
+    frames.set(++rafId, f);
+    if (!framePending) { framePending = true; addTimer(runFrame, 16, [], 0); }
+    return rafId;
+  };
+  g.cancelAnimationFrame = (id) => { frames.delete(id); };
+  g.queueMicrotask = (f) => Promise.resolve().then(f);
+  g.__seq = () => seq;
+  // `live`: `limit` is the real clock. Otherwise time jumps to each timer (page load, headless).
+  // Timers created at or after `before` wait for the next turn.
+  g.__runOne = (limit, live, before) => {
+    let best = -1;
+    for (let i = 0; i < timers.length; i++) {
+      const t = timers[i];
+      if (t.at > limit || t.seq >= before) continue;
+      if (best < 0 || t.at < timers[best].at || (t.at === timers[best].at && t.seq < timers[best].seq)) best = i;
+    }
+    if (best < 0) return false;
+    const t = timers.splice(best, 1)[0];
+    now = Math.max(now, live ? limit : t.at);
+    if (t.rep) { t.at = now + t.rep; t.seq = seq++; timers.push(t); }
+    try { if (typeof t.f === 'function') t.f(...t.a); } catch (e) { console.error('timer: ' + String(e)); }
+    return true;
+  };
+  g.__setClock = (ms) => { now = Math.max(now, ms); };
+  g.__nextDelay = () => (timers.length ? Math.max(0, Math.min(...timers.map((t) => t.at)) - now) : -1);
 
   const loc = N('location');
   const u = new URL_(loc);
@@ -250,7 +302,7 @@
   g.document = document;
   g.Node = Node; g.Element = Element; g.HTMLElement = Element; g.Text = Text; g.Event = Event; g.CustomEvent = CustomEvent; g.EventTarget = EventTarget;
   for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) g[k] = EventTarget.prototype[k].bind(Object.assign(g.__wl = g.__wl || {}, { __l: {} }));
-  g.__fire = (type) => { document.readyState = type === 'DOMContentLoaded' ? 'interactive' : 'complete'; document.dispatchEvent(new Event(type, { bubbles: true })); if (type === 'load') g.dispatchEvent(new Event('load')); };
+  g.__fire = (type) => { document.readyState = type === 'DOMContentLoaded' ? 'interactive' : 'complete'; if (type === 'load') g.dispatchEvent(new Event('load')); else document.dispatchEvent(new Event(type, { bubbles: true })); };
 
   // ---- input delivered after load (see js::JsHandle) ----
   g.__now = () => now;

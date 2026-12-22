@@ -51,6 +51,9 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
         elwt.set_control_flow(if busy || !insets_known { ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(30)) } else { ControlFlow::Wait });
         match event {
             Event::Resumed => {
+                if let Some(app) = app_o.as_mut() {
+                    app.set_visible(true);
+                }
                 let window = match &window_o {
                     Some(w) => w.clone(),
                     None => {
@@ -86,6 +89,9 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
                 window.request_redraw();
             }
             Event::Suspended => {
+                if let Some(app) = app_o.as_mut() {
+                    app.set_visible(false);
+                }
                 surface_o = None;
             }
             Event::AboutToWait => {
@@ -108,11 +114,21 @@ pub fn run(event_loop: EventLoop<()>, opts: Options) {
                     if redraw {
                         window.request_redraw();
                     }
+                    // sleep until the next page timer; pump() may just have started a turn
+                    let poll = app.busy().then(|| Instant::now() + Duration::from_millis(16));
+                    if let Some(at) = poll.into_iter().chain(app.next_wake()).min() {
+                        elwt.set_control_flow(ControlFlow::WaitUntil(at));
+                    }
                 }
             }
             Event::WindowEvent { event, .. } => {
               let (Some(window), Some(app)) = (window_o.clone(), app_o.as_mut()) else { return };
               match event {
+                WindowEvent::Occluded(hidden) => {
+                    if let Some(app) = app_o.as_mut() {
+                        app.set_visible(!hidden);
+                    }
+                }
                 WindowEvent::CloseRequested => {
                     app.save();
                     elwt.exit();
