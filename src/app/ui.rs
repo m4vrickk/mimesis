@@ -92,6 +92,8 @@ enum EventKind {
     Click { node: usize, x: f32, y: f32 },
     Input { node: usize, op: &'static str, text: String },
     Submit { node: usize },
+    /// A timer or animation frame came due.
+    Tick,
 }
 
 #[derive(Default)]
@@ -100,6 +102,8 @@ struct After {
     prevented: bool,
     nav: Option<String>,
     follow: Option<String>,
+    /// New wake-up time for a page that was not re-rendered.
+    next_timer: Option<Option<std::time::Instant>>,
 }
 
 struct Request {
@@ -144,18 +148,23 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
                         }
                         EventKind::Input { node, op, text } => js.input(*node as i64, op, text),
                         EventKind::Submit { node } => js.submit(*node as i64),
+                        EventKind::Tick => js.tick(),
                     };
                     match reply {
+                        // nothing visible changed: skip layout and only reschedule
+                        Some(r) if matches!(kind, EventKind::Tick) && !r.changed && r.nav.is_none() => {
+                            (None, After { update: true, next_timer: Some(r.next_timer), ..After::default() })
+                        }
                         // navigating away anyway: rendering the old page again would just waste seconds
-                        Some(r) if follow.is_some() && !r.prevented && r.nav.is_none() => (None, After { update: true, prevented: false, nav: None, follow }),
+                        Some(r) if follow.is_some() && !r.prevented && r.nav.is_none() => (None, After { update: true, prevented: false, nav: None, follow, next_timer: None }),
                         Some(r) => {
                             let nav = r.nav.clone().and_then(|n| url::Url::parse(&base).ok().and_then(|b| b.join(&n).ok()).map(|u| u.to_string()));
-                            let after = After { update: true, prevented: r.prevented, nav, follow };
+                            let after = After { update: true, prevented: r.prevented, nav, follow, next_timer: None };
                             let rendered = page::render_update(r, &base, log, js, req.opts, &fonts);
                             (Some(Loaded { url, rendered }), after)
                         }
                         // the script thread is gone: behave as if the page had no scripts
-                        None => (None, After { update: true, prevented: false, nav: None, follow }),
+                        None => (None, After { update: true, prevented: false, nav: None, follow, next_timer: None }),
                     }
                 }
             };
@@ -260,6 +269,8 @@ pub struct App {
     /// Most recently used tab ids, newest first (older pages are discarded to save memory).
     mru: Vec<u64>,
     pending: HashMap<u64, u64>,
+    /// False while the app is in the background: page timers pause.
+    visible: bool,
     seq: u64,
     pub w: u32,
     pub h: u32,
@@ -307,7 +318,7 @@ impl App {
         let (resp_tx, resp_rx) = channel();
         spawn_worker(req_rx, resp_tx);
         let fonts = FontSystem::load_system().expect("no fonts available");
-        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, preview: None, pinch_target: None, zoom_anchor: None, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, field: None, field_text: String::new(), native_ime: false, anim_t0: std::time::Instant::now(), focus_epoch: 0, focus_sig: (0, None, 0), last_size_requested: (0, 0) };
+        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), visible: true, seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, preview: None, pinch_target: None, zoom_anchor: None, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, field: None, field_text: String::new(), native_ime: false, anim_t0: std::time::Instant::now(), focus_epoch: 0, focus_sig: (0, None, 0), last_size_requested: (0, 0) };
         app.load_active();
         app
     }
@@ -819,6 +830,7 @@ impl App {
     /// Apply finished page loads. Returns true if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
+        self.run_due_timers();
         while let Ok(r) = self.rx.try_recv() {
             if self.pending.get(&r.tab_id) != Some(&r.seq) {
                 continue; // stale (superseded by a newer navigation)
@@ -826,6 +838,9 @@ impl App {
             self.pending.remove(&r.tab_id);
             changed = true;
             if r.after.update {
+                if let (Some(next), Some(p)) = (r.after.next_timer, self.pages.get(&r.tab_id)) {
+                    p.rendered.borrow_mut().next_timer = next;
+                }
                 if let Some(l) = r.loaded {
                     let zoom = self.site_for(&l.url).zoom;
                     self.pages.insert(r.tab_id, PageView { rendered: RefCell::new(l.rendered), zoom });
@@ -980,6 +995,26 @@ impl App {
         }
     }
 
+    /// The next time the shell must call `pump` for page scripts. Only the visible tab runs.
+    pub fn next_wake(&self) -> Option<std::time::Instant> {
+        let id = self.browser.tab().id;
+        if !self.visible || self.pending.contains_key(&id) {
+            return None;
+        }
+        self.pages.get(&id)?.rendered.borrow().next_timer
+    }
+
+    /// Shells report backgrounding; page timers pause while hidden.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    fn run_due_timers(&mut self) {
+        if self.next_wake().is_some_and(|t| t <= std::time::Instant::now()) {
+            self.send_event(EventKind::Tick, None);
+        }
+    }
+
     /// Hand an input event to the active page's script context (re-rendered on reply).
     fn send_event(&mut self, kind: EventKind, follow: Option<String>) -> bool {
         let id = self.browser.tab().id;
@@ -990,7 +1025,9 @@ impl App {
         self.seq += 1;
         self.pending.insert(id, self.seq);
         let opts = self.page_opts(&url);
-        let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Event { js, kind, base, log, url, follow }, opts, reader: false, user_agent: None, cached: false });
+        // timer re-renders reuse downloaded images instead of fetching them every frame
+        let cached = matches!(kind, EventKind::Tick);
+        let _ = self.tx.send(Request { tab_id: id, seq: self.seq, source: Source::Event { js, kind, base, log, url, follow }, opts, reader: false, user_agent: None, cached });
         true
     }
 

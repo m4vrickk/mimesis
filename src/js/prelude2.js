@@ -146,8 +146,6 @@
   setIf('visualViewport', { width: g.innerWidth, height: g.innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0, addEventListener: noop, removeEventListener: noop });
   setIf('postMessage', (m, o) => { g.setTimeout(() => { const ev = new g.Event('message'); ev.data = m; ev.origin = L.origin; ev.source = g; g.dispatchEvent(ev); }, 0); });
   for (const k of ['onerror', 'onload', 'onresize', 'onscroll', 'onhashchange', 'onpopstate', 'onbeforeunload', 'onunload', 'onmessage', 'onfocus', 'onblur', 'onpagehide', 'onpageshow', 'onunhandledrejection']) setIf(k, null);
-  const fire0 = g.__fire;
-  g.__fire = (type) => { fire0(type); if (type === 'load' && typeof g.onload === 'function') try { g.onload(new g.Event('load')); } catch (e) { N('log', 'error', String(e)); } };
   const screen = g.screen; if (screen) { setIf.call(null, 'x', 0); screen.orientation = screen.orientation || { type: 'portrait-primary', angle: 0, addEventListener: noop }; screen.pixelDepth = 24; }
   const nav0 = g.navigator;
   def(nav0, 'sendBeacon', () => true); def(nav0, 'clipboard', { writeText: () => Promise.resolve(), readText: () => Promise.resolve('') });

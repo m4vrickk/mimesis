@@ -364,7 +364,11 @@ fn android_main(app: AndroidApp) {
         let animating = sh.fling.abs() > 0.5 || sh.touch.is_some();
         let busy = sh.ui.as_ref().map_or(false, |u| u.busy());
         let timeout = if animating || busy || !sh.insets_known { 16 } else if sh.ime_active { 60 } else { 250 };
-        app.poll_events(Some(Duration::from_millis(timeout)), |event| {
+        let mut timeout = Duration::from_millis(timeout);
+        if let Some(at) = sh.ui.as_ref().and_then(|u| u.next_wake()) {
+            timeout = timeout.min(at.saturating_duration_since(std::time::Instant::now()));
+        }
+        app.poll_events(Some(timeout), |event| {
             if let PollEvent::Main(main) = event {
                 match main {
                     MainEvent::InitWindow { .. } => sh.attach_window(),
@@ -372,8 +376,16 @@ fn android_main(app: AndroidApp) {
                     MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => sh.resized(),
                     MainEvent::RedrawNeeded { .. } => sh.redraw = true,
                     MainEvent::InputAvailable => sh.input_ready = true,
+                    MainEvent::Resume { .. } => {
+                        if let Some(ui) = sh.ui.as_mut() {
+                            ui.set_visible(true);
+                        }
+                    }
                     MainEvent::Pause | MainEvent::SaveState { .. } => {
-                        if let Some(ui) = sh.ui.as_ref() {
+                        if let Some(ui) = sh.ui.as_mut() {
+                            if matches!(main, MainEvent::Pause) {
+                                ui.set_visible(false);
+                            }
                             ui.save();
                         }
                     }

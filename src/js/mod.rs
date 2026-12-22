@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boa_engine::{js_string, Context, JsResult, JsString, JsValue, NativeFunction, Source};
 use url::Url;
@@ -17,6 +17,8 @@ use crate::dom::{Dom, NodeData, NodeId, DOCUMENT};
 use crate::{css, html, net};
 
 struct Host {
+    /// Set by any DOM mutation; an idle tick does not need a re-render.
+    dirty: bool,
     dom: Dom,
     log: Vec<String>,
     location: String,
@@ -86,6 +88,9 @@ fn copy_node(dom: &mut Dom, id: NodeId, deep: bool) -> NodeId {
 
 fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let op = arg_str(args, 0, ctx)?;
+    if matches!(op.as_str(), "setText" | "setInner" | "append" | "remove" | "insertBefore" | "setAttr" | "removeAttr") {
+        with_host(|h| h.dirty = true);
+    }
     match op.as_str() {
         "location" => return Ok(s(with_host(|h| h.location.clone()))),
         "ua" => return Ok(s(net::user_agent())),
@@ -281,6 +286,8 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
 pub struct ScriptResult {
     pub dom: Dom,
     pub log: Vec<String>,
+    /// When the page next wants to run a timer or animation frame.
+    pub next_timer: Option<Instant>,
 }
 
 /// What a page script did in response to an input event.
@@ -291,6 +298,9 @@ pub struct EventReply {
     pub prevented: bool,
     /// A form submission asked to navigate here (GET forms only).
     pub nav: Option<String>,
+    /// The DOM was mutated while handling this command.
+    pub changed: bool,
+    pub next_timer: Option<Instant>,
 }
 
 pub enum JsCmd {
@@ -372,7 +382,7 @@ fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, so
         return None;
     }
     let dom = dom.take()?;
-    HOST.with(|h| *h.borrow_mut() = Some(Host { dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
+    HOST.with(|h| *h.borrow_mut() = Some(Host { dirty: false, dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
     let mut ctx = Context::default();
     let _ = ctx.register_global_callable(js_string!("__native"), 1, NativeFunction::from_fn_ptr(native));
     eval(&mut ctx, "prelude", include_str!("prelude.js"));
@@ -383,9 +393,32 @@ fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, so
     }
     eval(&mut ctx, "lifecycle", "__fire('DOMContentLoaded'); __fire('load');");
     let _ = ctx.run_jobs();
-    eval(&mut ctx, "timers", "__runTimers(2000, 500);");
-    let _ = ctx.run_jobs();
+    run_timers(&mut ctx, 2000.0, false, 500);
     Some(ctx)
+}
+
+/// Run due timers one task at a time, with a microtask checkpoint after each.
+fn run_timers(ctx: &mut Context, limit: f64, live: bool, max: usize) {
+    // In live mode, timers scheduled during this turn wait for the next one.
+    let before = if live { eval(ctx, "timers", "__seq()").unwrap_or_default() } else { "Infinity".into() };
+    let code = format!("__runOne({limit}, {live}, {before})");
+    for _ in 0..max {
+        let ran = eval(ctx, "timers", &code).is_some_and(|r| r == "true");
+        let _ = ctx.run_jobs();
+        if !ran {
+            break;
+        }
+    }
+}
+
+fn number(ctx: &mut Context, code: &str) -> f64 {
+    eval(ctx, "clock", code).and_then(|v| v.parse().ok()).unwrap_or(-1.0)
+}
+
+fn next_timer(ctx: &mut Context) -> Option<Instant> {
+    let ms = number(ctx, "__nextDelay()");
+    // An hour is far enough; the cap also keeps huge delays from overflowing.
+    (ms >= 0.0).then(|| Instant::now() + Duration::from_millis(ms.min(3_600_000.0) as u64))
 }
 
 fn snapshot() -> (Dom, Vec<String>) {
@@ -398,12 +431,13 @@ pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
     let sources = gather_sources(&dom, base, &mut log);
     let mut slot = Some(dom);
     match boot(&mut slot, base, vp, log, &sources) {
-        Some(ctx) => {
+        Some(mut ctx) => {
+            let next_timer = next_timer(&mut ctx);
             drop(ctx);
             let host = HOST.with(|h| h.borrow_mut().take()).unwrap();
-            ScriptResult { dom: host.dom, log: host.log }
+            ScriptResult { dom: host.dom, log: host.log, next_timer }
         }
-        None => ScriptResult { dom: slot.unwrap_or_else(|| Dom::new()), log: vec![] },
+        None => ScriptResult { dom: slot.unwrap_or_else(Dom::new), log: vec![], next_timer: None },
     }
 }
 
@@ -413,7 +447,7 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Opt
     let mut log = vec![];
     let sources = gather_sources(&dom, base, &mut log);
     if sources.is_empty() {
-        return (ScriptResult { dom, log }, None);
+        return (ScriptResult { dom, log, next_timer: None }, None);
     }
     let fallback = dom.clone();
     let (init_tx, init_rx) = channel::<ScriptResult>();
@@ -423,10 +457,15 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Opt
         let mut slot = Some(dom);
         let Some(mut ctx) = boot(&mut slot, &base, vp, log, &sources) else { return };
         let (dom, log) = snapshot();
-        if init_tx.send(ScriptResult { dom, log }).is_err() {
+        if init_tx.send(ScriptResult { dom, log, next_timer: next_timer(&mut ctx) }).is_err() {
             return;
         }
+        // Page time continues from where the load fast-forward stopped, at real speed.
+        let (origin, offset) = (Instant::now(), number(&mut ctx, "__now()"));
         while let Ok(cmd) = rx.recv() {
+            let clock = offset + origin.elapsed().as_secs_f64() * 1000.0;
+            eval(&mut ctx, "clock", &format!("__setClock({clock})"));
+            with_host(|h| h.dirty = false);
             let (reply, code) = match cmd {
                 JsCmd::Event { node, ty, detail, reply } => (reply, format!("__dispatch({}, {}, {})", node, json_escape(&ty), json_escape(&detail))),
                 JsCmd::Input { node, op, text, reply } => (reply, format!("__input({}, {}, {})", node, json_escape(&op), json_escape(&text))),
@@ -435,22 +474,23 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32)) -> (ScriptResult, Opt
             };
             let out = eval(&mut ctx, "event", &code).unwrap_or_default();
             let _ = ctx.run_jobs();
-            eval(&mut ctx, "timers", "__runTimers(__now() + 300, 200);");
-            let _ = ctx.run_jobs();
+            run_timers(&mut ctx, clock, true, 200);
             let (dom, log) = snapshot();
             let (flag, nav) = out.split_once('|').unwrap_or(("0", ""));
             let prevented = flag == "1";
             let nav = Some(nav.to_string()).filter(|n| !n.is_empty()).or_else(|| with_host(|h| h.pending_nav.take()));
             storage::flush();
-            let _ = reply.send(EventReply { dom, log, prevented, nav });
+            let changed = with_host(|h| std::mem::take(&mut h.dirty));
+            let next_timer = next_timer(&mut ctx);
+            let _ = reply.send(EventReply { dom, log, prevented, nav, changed, next_timer });
         }
     });
     if spawned.is_err() {
-        return (ScriptResult { dom: fallback, log: vec!["js thread failed".into()] }, None);
+        return (ScriptResult { dom: fallback, log: vec!["js thread failed".into()], next_timer: None }, None);
     }
     match init_rx.recv() {
         Ok(r) => (r, Some(JsHandle(tx))),
-        Err(_) => (ScriptResult { dom: fallback, log: vec!["js session crashed during load".into()] }, None),
+        Err(_) => (ScriptResult { dom: fallback, log: vec!["js session crashed during load".into()], next_timer: None }, None),
     }
 }
 
@@ -499,5 +539,39 @@ mod tests {
         // handled by the session loop; here we only check the call does not throw
         let t = run("location.assign('/next');document.getElementById('o').textContent='ok';");
         assert_eq!(t, "ok");
+    }
+
+    #[test]
+    fn promises_resume_between_timers() {
+        let t = run("var w=ms=>new Promise(r=>setTimeout(r,ms));(async()=>{await w(10);await w(10);await w(10);document.getElementById('o').textContent='done'})();");
+        assert_eq!(t, "done");
+    }
+
+    #[test]
+    fn animation_frames_share_a_timestamp_and_cancel() {
+        let t = run("var s=[],x=0;requestAnimationFrame(a=>{s.push(a);cancelAnimationFrame(c)});requestAnimationFrame(b=>{s.push(b);document.getElementById('o').textContent=[s[0]===s[1],x].join('|')});var c=requestAnimationFrame(()=>x++);");
+        assert_eq!(t, "true|0");
+    }
+
+    #[test]
+    fn capture_once_and_window_load() {
+        let t = run("var s=[],p=document.getElementById('o');document.addEventListener('k',()=>s.push('bubble'));document.addEventListener('k',()=>s.push('capture'),true);p.addEventListener('k',()=>s.push('once'),{once:true});p.dispatchEvent(new Event('k',{bubbles:true}));p.dispatchEvent(new Event('k',{bubbles:true}));var n=0;addEventListener('load',()=>n++);window.onload=()=>{n+=10};setTimeout(()=>p.textContent=s.join(',')+'|'+n,0);");
+        assert_eq!(t, "capture,once,bubble,capture,bubble|11");
+    }
+
+    #[test]
+    fn live_timers_follow_the_real_clock() {
+        let html = "<p id=o>0</p><script>var o=document.getElementById('o');o.addEventListener('click',()=>setTimeout(()=>o.textContent='fired',2500));</script>";
+        let base = Url::parse("https://example.com/").unwrap();
+        let (r, js) = start_session(crate::html::parse(html), &base, (800.0, 600.0));
+        let js = js.unwrap();
+        let p = r.dom.find_by_id("o").unwrap();
+        let click = js.event(p as i64, "click", "{}", Duration::from_secs(5)).unwrap();
+        assert!(click.next_timer.is_some() && !click.changed);
+        assert_eq!(click.dom.text_content(p), "0", "a delayed timer must not run early");
+        std::thread::sleep(Duration::from_millis(2600));
+        let tick = js.tick().unwrap();
+        assert!(tick.changed && tick.next_timer.is_none());
+        assert_eq!(tick.dom.text_content(p), "fired");
     }
 }
