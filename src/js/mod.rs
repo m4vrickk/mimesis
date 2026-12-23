@@ -4,6 +4,8 @@
 //! document; `prelude.js` builds the DOM API (Element, Node, events, timers,
 //! console, location, ...) on top of it.
 
+mod wasm;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
@@ -645,8 +647,10 @@ fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, so
     HOST.with(|h| *h.borrow_mut() = Some(Host { clock: 0.0, change_at: None, rev: 0, sheet_sig: (u64::MAX, String::new()), sheets: Rc::new(vec![]), ua: None, styles: None, layout: None, anim: anim.clone(), dirty: false, dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
     let mut ctx = Context::default();
     let _ = ctx.register_global_callable(js_string!("__native"), 1, NativeFunction::from_fn_ptr(native));
+    let _ = ctx.register_global_callable(js_string!("__wasm"), 1, NativeFunction::from_fn_ptr(wasm::native));
     eval(&mut ctx, "prelude", include_str!("prelude.js"));
     eval(&mut ctx, "prelude2", include_str!("prelude2.js"));
+    eval(&mut ctx, "prelude_wasm", include_str!("prelude_wasm.js"));
     for (name, code) in sources {
         eval(&mut ctx, name, code);
         let _ = ctx.run_jobs();
@@ -889,5 +893,84 @@ var q=id=>document.getElementById(id),b=q('box').getBoundingClientRect(),ab=docu
 var a=ab.getBoundingClientRect(),sp=q('sp').getBoundingClientRect(),det=document.createElement('div').getBoundingClientRect();\
 q('o').textContent=JSON.stringify([[b.x,b.y,b.width,b.height],[q('box').offsetWidth,q('box').offsetHeight,q('box').clientWidth,q('box').clientHeight,q('box').clientLeft],[a.x,a.y,a.width,a.height],q('hid').getBoundingClientRect().width,q('hid').offsetHeight,sp.width>40&&sp.height>8&&sp.x>20,det.width,document.documentElement.clientWidth]);");
         assert_eq!(r, "[[20,10,114,44],[114,44,110,40,2],[7,9,40,20],0,0,true,0,800]");
+    }
+
+    /// JS source for a `Uint8Array` holding the assembled module.
+    fn wasm(wat_src: &str) -> String {
+        let b = wat::parse_str(wat_src).expect("valid wat");
+        format!("new Uint8Array([{}])", b.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))
+    }
+
+    #[test]
+    fn webassembly_calls_exports_with_every_numeric_type() {
+        let m = wasm(r#"(module
+            (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+            (func (export "mul") (param i64 i64) (result i64) local.get 0 local.get 1 i64.mul)
+            (func (export "sqrt") (param f64) (result f64) local.get 0 f64.sqrt)
+            (func (export "swap") (param i32 i32) (result i32 i32) local.get 1 local.get 0)
+            (func (export "nop")))"#);
+        let r = probe(&format!("const i=new WebAssembly.Instance(new WebAssembly.Module({m})),e=i.exports;return [e.add(2,3),e.add(2147483647,1),String(e.mul(3n,4n)),e.sqrt(2).toFixed(4),e.swap(1,2),e.nop(),e.add.length,typeof WebAssembly.Module.exports(new WebAssembly.Module({m}))[0].name]"));
+        assert_eq!(r, r#"[5,-2147483648,"12","1.4142",[2,1],null,2,"string"]"#.replace("null", "null"));
+    }
+
+    #[test]
+    fn imports_call_js_and_see_memory() {
+        let m = wasm(r#"(module (import "env" "log" (func $log (param i32 i32) (result i32)))
+            (memory (export "mem") 1) (data (i32.const 16) "hi there")
+            (func (export "run") (result i32) (call $log (i32.const 16) (i32.const 8))))"#);
+        let r = probe(&format!("let seen='',inst;const mod=new WebAssembly.Module({m});inst=new WebAssembly.Instance(mod,{{env:{{log:(p,l)=>{{seen=String.fromCharCode(...new Uint8Array(inst.exports.mem.buffer,p,l));return 42}}}}}});return [inst.exports.run(),seen]"));
+        assert_eq!(r, r#"[42,"hi there"]"#);
+    }
+
+    #[test]
+    fn js_and_wasm_see_each_others_memory_writes() {
+        let m = wasm(r#"(module (memory (export "mem") 1)
+            (func (export "sum") (param i32 i32) (result i32) (local $s i32)
+              (block $done (loop $l (br_if $done (i32.eqz (local.get 1)))
+                (local.set $s (i32.add (local.get $s) (i32.load8_u (local.get 0))))
+                (local.set 0 (i32.add (local.get 0) (i32.const 1))) (local.set 1 (i32.sub (local.get 1) (i32.const 1))) (br $l))) (local.get $s))
+            (func (export "fill") (param i32 i32 i32) (loop $l (if (local.get 1) (then
+                (i32.store8 (local.get 0) (local.get 2)) (local.set 0 (i32.add (local.get 0) (i32.const 1))) (local.set 1 (i32.sub (local.get 1) (i32.const 1))) (br $l))))))"#);
+        let r = probe(&format!("const e=new WebAssembly.Instance(new WebAssembly.Module({m})).exports,b=new Uint8Array(e.mem.buffer);b.set([1,2,3,4],100);const s=e.sum(100,4);e.fill(200,3,9);return [s,Array.from(new Uint8Array(e.mem.buffer,198,6)),e.mem.buffer===e.mem.buffer]"));
+        assert_eq!(r, "[10,[0,0,9,9,9,0],true]");
+    }
+
+    #[test]
+    fn memory_growth_detaches_old_buffers() {
+        let m = wasm(r#"(module (memory (export "mem") 1 4) (func (export "grow") (result i32) (memory.grow (i32.const 1))))"#);
+        let r = probe(&format!("const e=new WebAssembly.Instance(new WebAssembly.Module({m})).exports;const a=e.mem.buffer;const old=e.grow();const b=e.mem.buffer;const old2=e.mem.grow(1);let err='';try{{e.mem.grow(9)}}catch(x){{err=x.name}}return [old,a.byteLength,b.byteLength,e.mem.buffer.byteLength,old2,err]"));
+        // `b` was the buffer after the wasm-side grow; `mem.grow(1)` then detached it
+        assert_eq!(r, r#"[1,0,0,196608,2,"RangeError"]"#);
+    }
+
+    #[test]
+    fn traps_limits_and_bad_modules_raise_the_right_errors() {
+        let m = wasm(r#"(module (func (export "boom") unreachable) (func (export "spin") (loop $l (br $l))) (func (export "div") (param i32) (result i32) (i32.div_u (i32.const 1) (local.get 0))))"#);
+        let r = probe(&format!("const e=new WebAssembly.Instance(new WebAssembly.Module({m})).exports,n=f=>{{try{{f();return 'none'}}catch(x){{return x.name+':'+(x instanceof WebAssembly.RuntimeError)}}}};let spin='';try{{e.spin()}}catch(x){{spin=/limit/.test(x.message)}}let bad='';try{{new WebAssembly.Module(new Uint8Array([1,2,3]))}}catch(x){{bad=x.name+(x instanceof WebAssembly.CompileError)}}return [n(()=>e.boom()),n(()=>e.div(0)),spin,bad,WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0])),WebAssembly.validate(new Uint8Array([1,2,3])),WebAssembly.validate('(module)'.length?new Uint8Array(0):0),e.div(1)]"));
+        assert_eq!(r, r#"["RuntimeError:true","RuntimeError:true",true,"CompileErrortrue",true,false,false,1]"#);
+    }
+
+    #[test]
+    fn link_errors_and_js_exceptions_in_imports() {
+        let m = wasm(r#"(module (import "env" "f" (func $f)) (func (export "go") (call $f)))"#);
+        let r = probe(&format!("const mod=new WebAssembly.Module({m});const kind=f=>{{try{{f();return 'none'}}catch(x){{return x.name}}}};const a=kind(()=>new WebAssembly.Instance(mod));const b=kind(()=>new WebAssembly.Instance(mod,{{}}));const c=kind(()=>new WebAssembly.Instance(mod,{{env:{{f:1}}}}));let msg='';const i=new WebAssembly.Instance(mod,{{env:{{f(){{throw new Error('boom')}}}}}});try{{i.exports.go()}}catch(x){{msg=x.message+':'+x.constructor.name}}return [a,b,c,msg,JSON.stringify(WebAssembly.Module.imports(mod))]"));
+        assert_eq!(r, r#"["TypeError","TypeError","LinkError","boom:Error","[{\"module\":\"env\",\"name\":\"f\",\"kind\":\"function\"}]"]"#);
+    }
+
+    #[test]
+    fn globals_and_shared_memory_work_across_instances() {
+        let a = wasm(r#"(module (memory (export "mem") 1) (global (export "counter") (mut i32) (i32.const 7)) (global (export "k") i32 (i32.const 3))
+            (func (export "bump") (global.set 0 (i32.add (global.get 0) (i32.const 1)))))"#);
+        let b = wasm(r#"(module (import "x" "mem" (memory 1)) (import "x" "g" (global (mut i32))) (import "x" "c" (global i32))
+            (func (export "peek") (result i32) (i32.load (i32.const 0))) (func (export "g") (result i32) (global.get 0)) (func (export "c") (result i32) (global.get 1)))"#);
+        let r = probe(&format!("const A=new WebAssembly.Instance(new WebAssembly.Module({a})).exports;A.bump();const before=A.counter.value;A.counter.value=40;new Uint32Array(A.mem.buffer)[0]=123456;const B=new WebAssembly.Instance(new WebAssembly.Module({b}),{{x:{{mem:A.mem,g:A.counter,c:77}}}}).exports;let imm='';try{{A.k.value=1}}catch(x){{imm=x.name}}const own=new WebAssembly.Global({{value:'i64',mutable:true}},5n);own.value=9n;return [before,A.k.value,B.peek(),B.g(),B.c(),imm,String(own.value),A.mem===A.mem]"));
+        assert_eq!(r, r#"[8,3,123456,40,77,"TypeError","9",true]"#);
+    }
+
+    #[test]
+    fn promise_api_instantiates_and_rejects() {
+        let m = wasm(r#"(module (func (export "two") (result i32) (i32.const 2)))"#);
+        let r = run(&format!("var out=[];WebAssembly.instantiate({m}).then(r=>{{out.push(r.instance.exports.two(),r.module instanceof WebAssembly.Module);return WebAssembly.instantiate(r.module)}}).then(i=>{{out.push(i instanceof WebAssembly.Instance);return WebAssembly.compile(new Uint8Array([9]))}}).catch(e=>out.push(e.name)).then(()=>document.getElementById('o').textContent=JSON.stringify(out));"));
+        assert_eq!(r, r#"[2,true,true,"CompileError"]"#);
     }
 }

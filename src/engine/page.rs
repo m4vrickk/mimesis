@@ -498,13 +498,16 @@ impl Rendered {
 }
 
 /// Re-render a script-free page at the next animation frame.
+/// Re-render a script-free page at the next animation frame, at wall-clock page time.
 pub fn render_frame(dom: &Arc<Dom>, base: &str, prev_log: Vec<String>, opts: RenderOptions, fonts: &FontSystem, anim: crate::anim::SharedAnim) -> Rendered {
+    let now = crate::anim::lock(&anim).wall_ms();
+    render_frame_at(dom, base, prev_log, opts, fonts, anim, now)
+}
+
+/// As `render_frame`, with the page time given by the caller (tests use this to be deterministic).
+pub fn render_frame_at(dom: &Arc<Dom>, base: &str, prev_log: Vec<String>, opts: RenderOptions, fonts: &FontSystem, anim: crate::anim::SharedAnim, now_ms: f64) -> Rendered {
     let base = Url::parse(base).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-    {
-        let mut a = crate::anim::lock(&anim);
-        let now = a.wall_ms();
-        a.advance(now);
-    }
+    crate::anim::lock(&anim).advance(now_ms);
     let title = dom.find_by_tag("title").map(|t| dom.text_content(t).trim().to_string()).unwrap_or_default();
     let key = layout_key(&anim, Arc::as_ptr(dom) as usize as u64);
     let mut r = render_dom((**dom).clone(), &base, opts, fonts, title, prev_log, &anim, Some(key));
@@ -843,6 +846,11 @@ mod tests {
         render_html(html, &Url::parse("https://site.test/dir/page.html").unwrap(), opts, &fonts)
     }
 
+    /// The page time the test set with `advance`: frames must not depend on how fast the test runs.
+    fn page_now(r: &Rendered) -> f64 {
+        crate::anim::lock(&r.anim).now
+    }
+
     fn dark_at(r: &Rendered, x: u32, y: u32) -> u8 {
         255 - r.canvas.data[((y * r.canvas.w + x) * 4) as usize]
     }
@@ -860,7 +868,7 @@ mod tests {
         let dom = r.frame_dom.clone().expect("frame dom kept for re-rendering");
         let at = |ms: f64| {
             crate::anim::lock(&r.anim).advance(ms);
-            let f = render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone());
+            let f = render_frame_at(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone(), page_now(&r));
             dark_at(&f, 50, 50)
         };
         let (a, b, c) = (at(100.0), at(500.0), at(900.0));
@@ -876,7 +884,7 @@ mod tests {
         let r = render_html(&html, &Url::parse("https://site.test/").unwrap(), opts, &fonts);
         let dom = r.frame_dom.clone().unwrap();
         crate::anim::lock(&r.anim).advance(2000.0);
-        let f = render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone());
+        let f = render_frame_at(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone(), page_now(&r));
         assert!(!f.animating && f.next_timer.is_none() && f.frame_dom.is_none());
         assert_eq!(dark_at(&f, 50, 50), 255);
     }
@@ -925,7 +933,7 @@ s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(
         let dom = r.frame_dom.clone().unwrap();
         let at = |ms: f64, x: u32| {
             crate::anim::lock(&r.anim).advance(ms);
-            dark_at(&render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone()), x, 10)
+            dark_at(&render_frame_at(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone(), page_now(&r)), x, 10)
         };
         assert_eq!((at(0.0, 10), at(0.0, 60)), (255, 0));
         assert_eq!((at(500.0, 10), at(500.0, 60)), (0, 255)); // box now spans 50..70
@@ -944,7 +952,7 @@ s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(
         let dom = r.frame_dom.clone().unwrap();
         let frame = |ms: f64| {
             crate::anim::lock(&r.anim).advance(ms);
-            render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone()).canvas.data
+            render_frame_at(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone(), page_now(&r)).canvas.data
         };
         let fresh = |ms: f64| {
             LAYOUTS.with(|c| c.borrow_mut().clear());
@@ -952,7 +960,14 @@ s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(
         };
         for ms in [100.0, 350.0, 700.0] {
             let cached = frame(ms);
-            assert!(cached == fresh(ms), "frame at {ms}ms differs between reused and fresh layout");
+            let full = fresh(ms);
+            if cached != full {
+                let diffs: Vec<usize> = (0..cached.len() / 4).filter(|i| cached[i * 4..i * 4 + 4] != full[i * 4..i * 4 + 4]).collect();
+                let w = 300usize;
+                let (minx, maxx) = (diffs.iter().map(|i| i % w).min().unwrap(), diffs.iter().map(|i| i % w).max().unwrap());
+                let (miny, maxy) = (diffs.iter().map(|i| i / w).min().unwrap(), diffs.iter().map(|i| i / w).max().unwrap());
+                panic!("frame at {ms}ms differs between reused and fresh layout: {} px in x {minx}..{maxx}, y {miny}..{maxy}; first {:?} vs {:?}", diffs.len(), &cached[diffs[0] * 4..diffs[0] * 4 + 4], &full[diffs[0] * 4..diffs[0] * 4 + 4]);
+            }
         }
     }
 
@@ -969,7 +984,7 @@ s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(
             let before = BAND_REPAINTS.with(|c| c.get());
             let frame = |ms: f64| {
                 crate::anim::lock(&r.anim).advance(ms);
-                let f = render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone());
+                let f = render_frame_at(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone(), page_now(&r));
                 (f.top, f.canvas.data)
             };
             let fresh = |ms: f64| {
@@ -996,7 +1011,7 @@ s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(
             let before = REUSES.with(|c| c.get());
             for ms in [50.0, 100.0, 150.0] {
                 crate::anim::lock(&r.anim).advance(ms);
-                render_frame(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone());
+                render_frame_at(&dom, "https://site.test/", vec![], opts, &fonts, r.anim.clone(), page_now(&r));
             }
             REUSES.with(|c| c.get()) - before
         };

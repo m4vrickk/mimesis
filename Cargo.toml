@@ -20,6 +20,7 @@ resvg = { version = "0.51.0", default-features = false }
 cookie_store = "0.21"
 serde_json = "1"
 psl = "2"
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
 
 [features]
 default = []
@@ -46,3 +47,6 @@ android-activity = { version = "0.6", features = ["game-activity"] }
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+wat = "1"
