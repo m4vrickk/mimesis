@@ -7,7 +7,7 @@
     let w = nodes.get(id);
     if (!w) {
       const t = +N('nodeType', id);
-      w = t === 1 ? new Element(id) : (t === 3 ? new Text(id) : new Node(id));
+      w = t === 1 ? new Element(id) : (t === 11 ? new DocumentFragment(id) : (t === 3 ? new Text(id) : (t === 8 ? new Comment(id) : new Node(id))));
       nodes.set(id, w);
     }
     return w;
@@ -93,6 +93,41 @@
     get nodeValue() { return this.data; }
     set nodeValue(v) { this.data = v; }
     get nodeName() { return '#text'; }
+    get length() { return this.data.length; }
+    get wholeText() { return this.data; }
+    substringData(o, n) { return this.data.substr(o, n); }
+    appendData(s) { this.data = this.data + s; }
+    insertData(o, s) { const d = this.data; this.data = d.slice(0, o) + s + d.slice(o); }
+    deleteData(o, n) { const d = this.data; this.data = d.slice(0, o) + d.slice(o + n); }
+    replaceData(o, n, s) { const d = this.data; this.data = d.slice(0, o) + s + d.slice(o + n); }
+    splitText(o) {
+      const d = this.data, tail = g.document.createTextNode(d.slice(o));
+      this.data = d.slice(0, o);
+      const p = this.parentNode;
+      if (p) p.insertBefore(tail, this.nextSibling);
+      return tail;
+    }
+  }
+  class Comment extends Text { get nodeName() { return '#comment'; } }
+  class DocumentFragment extends Node {
+    get nodeName() { return '#document-fragment'; }
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+    get firstElementChild() { return this.children[0] || null; }
+    get lastElementChild() { const c = this.children; return c[c.length - 1] || null; }
+    get childElementCount() { return this.children.length; }
+    get innerHTML() { return this.childNodes.map((n) => (n.nodeType === 1 ? n.outerHTML : n.textContent)).join(''); }
+    set innerHTML(v) { N('setInner', this.__id, String(v)); }
+    append(...xs) { xs.forEach((x) => this.appendChild(typeof x === 'string' ? g.document.createTextNode(x) : x)); }
+    prepend(...xs) { const f = this.firstChild; xs.forEach((x) => this.insertBefore(typeof x === 'string' ? g.document.createTextNode(x) : x, f)); }
+    querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+    querySelectorAll(s) { return this.children.flatMap((c) => [...(c.matches(s) ? [c] : []), ...c.querySelectorAll(s)]); }
+    getElementById(id) { return this.querySelector('#' + id); }
+  }
+  function isFocusable(e) {
+    if (e.nodeType !== 1 || e.hasAttribute('disabled')) return false;
+    const t = e.localName;
+    if (t === 'input') return (e.getAttribute('type') || '').toLowerCase() !== 'hidden';
+    return ['select', 'textarea', 'button', 'summary', 'iframe'].includes(t) || ((t === 'a' || t === 'area') && e.hasAttribute('href')) || e.hasAttribute('tabindex') || e.hasAttribute('contenteditable');
   }
   class Element extends Node {
     get tagName() { return N('tag', this.__id).toUpperCase(); }
@@ -115,9 +150,27 @@
     get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
     get firstElementChild() { return this.children[0] || null; }
     get childElementCount() { return this.children.length; }
-    get innerHTML() { return N('innerHTML', this.__id); }
-    set innerHTML(v) { N('setInner', this.__id, String(v)); }
+    get innerHTML() { return this.localName === 'template' ? this.content.innerHTML : N('innerHTML', this.__id); }
+    set innerHTML(v) { if (this.localName === 'template') this.content.innerHTML = v; else N('setInner', this.__id, String(v)); }
     get outerHTML() { return N('outerHTML', this.__id); }
+    set outerHTML(v) {
+      const p = this.parentNode;
+      if (!p) return;
+      const t = g.document.createElement(p.nodeType === 1 ? p.localName : 'div');
+      t.innerHTML = String(v);
+      while (t.firstChild) p.insertBefore(t.firstChild, this);
+      p.removeChild(this);
+    }
+    // <template>: parsed children move into the content fragment the first time it is used
+    get content() {
+      if (this.localName !== 'template') return undefined;
+      if (!this.__content) {
+        const f = g.document.createDocumentFragment();
+        while (this.firstChild) f.appendChild(this.firstChild);
+        Object.defineProperty(this, '__content', { value: f, enumerable: false });
+      }
+      return this.__content;
+    }
     get innerText() { return this.textContent; }
     set innerText(v) { this.textContent = v; }
     get attributes() { return J(N('attrs', this.__id)); }
@@ -152,9 +205,29 @@
     closest(s) { for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (n.matches(s)) return n; return null; }
     getElementsByTagName(t) { return this.querySelectorAll(t); }
     getElementsByClassName(c) { return this.querySelectorAll('.' + c.trim().split(/\s+/).join('.')); }
-    getBoundingClientRect() { N('flush', String(now)); return { x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
-    get clientWidth() { return 0; } get clientHeight() { return 0; }
-    focus() {} blur() {} click() { this.dispatchEvent(new Event('click', { bubbles: true })); }
+    // [x, y, w, h, borderTop, borderRight, borderBottom, borderLeft] from a real layout, or null (detached / not rendered)
+    __geom() { const v = N('rect', this.__id, String(now)); return v === null ? null : J(v); }
+    getBoundingClientRect() {
+      const r = this.__geom() || [0, 0, 0, 0, 0, 0, 0, 0], sy = g.scrollY || 0, sx = g.scrollX || 0;
+      const x = r[0] - sx, y = r[1] - sy;
+      return { x, y, left: x, top: y, width: r[2], height: r[3], right: x + r[2], bottom: y + r[3], toJSON() { return { x, y, width: r[2], height: r[3] }; } };
+    }
+    get clientWidth() { if (this === g.document.documentElement) return g.innerWidth; const r = this.__geom(); return r ? Math.round(r[2] - r[5] - r[7]) : 0; }
+    get clientHeight() { if (this === g.document.documentElement) return g.innerHeight; const r = this.__geom(); return r ? Math.round(r[3] - r[4] - r[6]) : 0; }
+    focus() {
+      if (!isFocusable(this) || g.__focused === this) return;
+      const prev = g.__focused;
+      if (prev) prev.blur();
+      g.__focused = this;
+      this.dispatchEvent(new Event('focus'));
+      this.dispatchEvent(new Event('focusin', { bubbles: true }));
+    }
+    blur() {
+      if (g.__focused !== this) return;
+      g.__focused = null;
+      this.dispatchEvent(new Event('blur'));
+      this.dispatchEvent(new Event('focusout', { bubbles: true }));
+    } click() { this.dispatchEvent(new Event('click', { bubbles: true })); }
     append(...xs) { xs.forEach((x) => this.appendChild(typeof x === 'string' ? document.createTextNode(x) : x)); }
     prepend(...xs) { const f = this.firstChild; xs.forEach((x) => this.insertBefore(typeof x === 'string' ? document.createTextNode(x) : x, f)); }
     getContext() { return null; }
@@ -166,7 +239,7 @@
     createElement(t) { return wrap(+N('createEl', String(t))); },
     createElementNS(ns, t) { return wrap(+N('createEl', String(t))); },
     createTextNode(s) { return wrap(+N('createText', String(s))); },
-    createDocumentFragment() { return wrap(+N('createEl', 'div')); },
+    createDocumentFragment() { return wrap(+N('createEl', '#document-fragment')); },
     getElementById(id) { return wrap(+N('byId', String(id))); },
     querySelector(s) { return this.documentElement.querySelector(s); },
     querySelectorAll(s) { return this.documentElement.querySelectorAll(s); },
@@ -297,7 +370,7 @@
   g.MutationObserver = g.IntersectionObserver = g.ResizeObserver = class { observe() {} disconnect() {} unobserve() {} takeRecords() { return []; } };
   for (const n of ['HTMLIFrameElement','HTMLInputElement','HTMLTextAreaElement','HTMLSelectElement','HTMLAnchorElement','HTMLCanvasElement','HTMLImageElement','HTMLFormElement','HTMLButtonElement','HTMLOptionElement','HTMLTemplateElement','HTMLScriptElement','SVGElement','DocumentFragment','Comment','ShadowRoot','Window','Document','MessageChannel_unused']) { if (!g[n]) g[n] = class extends Element {}; }
   g.Document = class {}; g.Window = class {};
-  Object.defineProperty(document, 'activeElement', { get() { return document.body; } });
+  Object.defineProperty(document, 'activeElement', { get() { const f = g.__focused; return f && document.documentElement.contains(f) ? f : document.body; } });
   Object.defineProperty(document, 'defaultView', { get() { return g; } });
   g.window = g.self = g.top = g.parent = g.globalThis;
   g.document = document;

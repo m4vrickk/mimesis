@@ -217,13 +217,14 @@
   def(E, 'scrollIntoView', noop); def(E, 'scrollTo', noop); def(E, 'scrollBy', noop); def(E, 'scroll', noop); def(E, 'requestFullscreen', () => Promise.reject(new Error('unsupported'))); def(E, 'setPointerCapture', noop); def(E, 'releasePointerCapture', noop);
   def(E, 'checkVisibility', function () { return !this.hidden && !/display\s*:\s*none/.test(this.getAttribute('style') || ''); });
   const shown = (el) => (el.isConnected !== false && el.checkVisibility() ? 1 : 0);
-  getter(E, 'offsetWidth', function () { return this === doc.documentElement || this === doc.body ? g.innerWidth : shown(this); });
-  getter(E, 'offsetHeight', function () { return this === doc.documentElement || this === doc.body ? g.innerHeight : shown(this); });
-  getter(E, 'offsetTop', function () { return 0; }); getter(E, 'offsetLeft', function () { return 0; });
+  getter(E, 'offsetWidth', function () { const r = this.__geom(); return r ? Math.round(r[2]) : 0; });
+  getter(E, 'offsetHeight', function () { const r = this.__geom(); return r ? Math.round(r[3]) : 0; });
+  getter(E, 'offsetTop', function () { const r = this.__geom(); return r ? Math.round(r[1]) : 0; });
+  getter(E, 'offsetLeft', function () { const r = this.__geom(); return r ? Math.round(r[0]) : 0; });
   getter(E, 'offsetParent', function () { return this === doc.body ? null : doc.body; });
   getter(E, 'scrollHeight', function () { return this.clientHeight; }); getter(E, 'scrollWidth', function () { return this.clientWidth; });
-  getter(E, 'clientTop', function () { return 0; }); getter(E, 'clientLeft', function () { return 0; });
-  def(E, 'getClientRects', function () { return shown(this) ? [this.getBoundingClientRect()] : []; });
+  getter(E, 'clientTop', function () { const r = this.__geom(); return r ? Math.round(r[4]) : 0; }); getter(E, 'clientLeft', function () { const r = this.__geom(); return r ? Math.round(r[7]) : 0; });
+  def(E, 'getClientRects', function () { return this.__geom() ? [this.getBoundingClientRect()] : []; });
   def(E, 'scrollTop', 0); def(E, 'scrollLeft', 0);
   getter(E, 'isConnected', function () { for (let n = this; n; n = n.parentNode) if (n === doc.documentElement) return true; return false; });
   getter(E, 'ownerDocument', function () { return doc; });
@@ -258,7 +259,102 @@
   });
   // Document
   def(doc, 'createComment', (s) => doc.createTextNode(''));
-  def(doc, 'createRange', () => ({ selectNode: noop, selectNodeContents: noop, setStart: noop, setEnd: noop, collapse: noop, detach: noop, cloneRange() { return this; }, getBoundingClientRect: () => ({ x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 }), getClientRects: () => [], createContextualFragment(html) { const t = doc.createElement('div'); t.innerHTML = html; return t; }, commonAncestorContainer: doc.body, collapsed: true, startContainer: doc.body, endContainer: doc.body, startOffset: 0, endOffset: 0, toString: () => '' }));
+  // ---------- reflected attributes ----------
+  for (const [prop, attr] of [['name', 'name'], ['title', 'title'], ['alt', 'alt'], ['placeholder', 'placeholder'], ['target', 'target'], ['rel', 'rel'], ['action', 'action'], ['lang', 'lang'], ['dir', 'dir'], ['accept', 'accept'], ['autocomplete', 'autocomplete'], ['pattern', 'pattern'], ['min', 'min'], ['max', 'max'], ['step', 'step'], ['htmlFor', 'for'], ['download', 'download'], ['label', 'label'], ['role', 'role']]) {
+    try { if (!(prop in E)) Object.defineProperty(E, prop, { get() { return this.getAttribute(attr) || ''; }, set(v) { this.setAttribute(attr, v); }, configurable: true }); } catch (e) {}
+  }
+  for (const [prop, attr] of [['disabled', 'disabled'], ['readOnly', 'readonly'], ['required', 'required'], ['multiple', 'multiple'], ['autofocus', 'autofocus'], ['selected', 'selected'], ['open', 'open']]) {
+    try { if (!(prop in E)) Object.defineProperty(E, prop, { get() { return this.hasAttribute(attr); }, set(v) { if (v) this.setAttribute(attr, ''); else this.removeAttribute(attr); }, configurable: true }); } catch (e) {}
+  }
+  // ---------- Range ----------
+  const nlen = (n) => (n.nodeType === 3 || n.nodeType === 8 ? n.data.length : n.childNodes.length);
+  const idx = (n) => n.parentNode.childNodes.indexOf(n);
+  const pathOf = (n) => { const p = []; for (let x = n; x && x.parentNode; x = x.parentNode) p.unshift(idx(x)); return p; };
+  // boundary points compare like paths: (node, offset) sits just before child `offset`
+  const cmpPoints = (a, ao, b, bo) => {
+    const A = pathOf(a).concat([ao - 0.5]), B = pathOf(b).concat([bo - 0.5]);
+    for (let i = 0; i < Math.min(A.length, B.length); i++) if (A[i] !== B[i]) return A[i] < B[i] ? -1 : 1;
+    return A.length === B.length ? 0 : A.length < B.length ? -1 : 1;
+  };
+  const isChars = (n) => n.nodeType === 3 || n.nodeType === 8;
+  const frag = () => doc.createDocumentFragment();
+  class Range {
+    constructor() { this.startContainer = doc; this.startOffset = 0; this.endContainer = doc; this.endOffset = 0; }
+    get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
+    get commonAncestorContainer() {
+      for (let n = this.startContainer; n; n = n.parentNode) if (n === this.endContainer || n.contains(this.endContainer)) return n;
+      return doc;
+    }
+    setStart(n, o) { this.startContainer = n; this.startOffset = o; if (cmpPoints(n, o, this.endContainer, this.endOffset) > 0) { this.endContainer = n; this.endOffset = o; } }
+    setEnd(n, o) { this.endContainer = n; this.endOffset = o; if (cmpPoints(this.startContainer, this.startOffset, n, o) > 0) { this.startContainer = n; this.startOffset = o; } }
+    setStartBefore(n) { this.setStart(n.parentNode, idx(n)); } setStartAfter(n) { this.setStart(n.parentNode, idx(n) + 1); }
+    setEndBefore(n) { this.setEnd(n.parentNode, idx(n)); } setEndAfter(n) { this.setEnd(n.parentNode, idx(n) + 1); }
+    selectNode(n) { const p = n.parentNode, i = idx(n); this.startContainer = this.endContainer = p; this.startOffset = i; this.endOffset = i + 1; }
+    selectNodeContents(n) { this.startContainer = this.endContainer = n; this.startOffset = 0; this.endOffset = nlen(n); }
+    collapse(toStart) { if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; } else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; } }
+    cloneRange() { const r = new Range(); r.startContainer = this.startContainer; r.startOffset = this.startOffset; r.endContainer = this.endContainer; r.endOffset = this.endOffset; return r; }
+    detach() {}
+    compareBoundaryPoints(how, src) {
+      const [a, ao] = how === 0 || how === 3 ? [this.startContainer, this.startOffset] : [this.endContainer, this.endOffset];
+      const [b, bo] = how === 0 || how === 2 ? [src.startContainer, src.startOffset] : [src.endContainer, src.endOffset];
+      return cmpPoints(a, ao, b, bo);
+    }
+    comparePoint(n, o) { return cmpPoints(n, o, this.startContainer, this.startOffset) < 0 ? -1 : cmpPoints(n, o, this.endContainer, this.endOffset) > 0 ? 1 : 0; }
+    isPointInRange(n, o) { return this.comparePoint(n, o) === 0; }
+    intersectsNode(n) { const p = n.parentNode, i = p ? idx(n) : 0; return !p || (cmpPoints(p, i, this.endContainer, this.endOffset) < 0 && cmpPoints(p, i + 1, this.startContainer, this.startOffset) > 0); }
+    // shared by cloneContents / extractContents / deleteContents
+    _contents(mode) {
+      const out = frag();
+      if (this.collapsed) return out;
+      const sc = this.startContainer, so = this.startOffset, ec = this.endContainer, eo = this.endOffset;
+      if (sc === ec && isChars(sc)) {
+        const c = sc.cloneNode(false); c.data = sc.data.slice(so, eo); out.appendChild(c);
+        if (mode !== 'clone') { sc.data = sc.data.slice(0, so) + sc.data.slice(eo); this.collapse(true); }
+        return out;
+      }
+      const common = this.commonAncestorContainer;
+      const topChild = (n) => { let x = n; while (x.parentNode !== common) x = x.parentNode; return x; };
+      const first = sc === common ? null : topChild(sc), last = ec === common ? null : topChild(ec);
+      const kids = common.childNodes;
+      const from = first ? idx(first) + 1 : so, to = last ? idx(last) : eo;
+      const middle = kids.slice(from, to);
+      const part = (node, isStart) => {
+        if (isChars(isStart ? sc : ec) && node === (isStart ? sc : ec)) {
+          const c = node.cloneNode(false);
+          c.data = isStart ? node.data.slice(so) : node.data.slice(0, eo);
+          if (mode !== 'clone') node.data = isStart ? node.data.slice(0, so) : node.data.slice(eo);
+          return c;
+        }
+        const c = node.cloneNode(false), r = new Range();
+        if (isStart) { r.setStart(sc, so); r.setEnd(node, nlen(node)); } else { r.setStart(node, 0); r.setEnd(ec, eo); }
+        c.appendChild(r._contents(mode));
+        return c;
+      };
+      if (first) out.appendChild(part(first, true));
+      for (const m of middle) { if (mode === 'clone') out.appendChild(m.cloneNode(true)); else out.appendChild(m); }
+      if (last) out.appendChild(part(last, false));
+      if (mode !== 'clone') { const at = first ? idx(first) + 1 : so; this.startContainer = this.endContainer = common; this.startOffset = this.endOffset = at; }
+      return out;
+    }
+    cloneContents() { return this._contents('clone'); }
+    extractContents() { return this._contents('extract'); }
+    deleteContents() { this._contents('delete'); }
+    insertNode(n) {
+      let c = this.startContainer, o = this.startOffset;
+      if (isChars(c)) { const tail = c.splitText(o); c.parentNode.insertBefore(n, tail); this.setEnd(n.parentNode, idx(n) + 1); return; }
+      const ref = c.childNodes[o] || null; c.insertBefore(n, ref);
+      if (this.collapsed) this.setEnd(c, o + (n.nodeType === 11 ? n.childNodes.length : 1));
+    }
+    surroundContents(p) { const f = this.extractContents(); this.insertNode(p); p.appendChild(f); this.selectNode(p); }
+    createContextualFragment(html) { const t = doc.createElement('div'); t.innerHTML = html; const f = frag(); while (t.firstChild) f.appendChild(t.firstChild); return f; }
+    toString() { return this.cloneContents().textContent; }
+    getClientRects() { const e = this._box(); return e ? [e.getBoundingClientRect()] : []; }
+    // element ranges report that element's box; text ranges fall back to the containing element (no per-line boxes)
+    getBoundingClientRect() { const e = this._box(); return e ? e.getBoundingClientRect() : { x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 }; }
+    _box() { if (this.collapsed) return null; let n = this.commonAncestorContainer; if (n.nodeType === 1 && this.startContainer === n && this.endContainer === n && this.endOffset - this.startOffset === 1) n = n.childNodes[this.startOffset]; return n.nodeType === 1 ? n : n.parentNode; }
+  }
+  def(g, 'Range', Range);
+  def(doc, 'createRange', () => new Range());
   def(doc, 'createTreeWalker', (root) => { const list = []; (function w(n) { for (const c of n.childNodes) { list.push(c); w(c); } })(root); let i = -1; return { root, currentNode: root, nextNode() { return list[++i] || null; }, previousNode() { return list[--i] || null; } }; });
   def(doc, 'createNodeIterator', doc.createTreeWalker);
   def(doc, 'hidden', false); def(doc, 'visibilityState', 'visible'); def(doc, 'currentScript', null); def(doc, 'characterSet', 'UTF-8'); def(doc, 'charset', 'UTF-8'); def(doc, 'compatMode', 'CSS1Compat'); def(doc, 'contentType', 'text/html'); def(doc, 'designMode', 'off'); def(doc, 'dir', ''); def(doc, 'lastModified', ''); def(doc, 'URL', L.href); def(doc, 'documentURI', L.href); def(doc, 'domain', L.hostname); def(doc, 'location', L); def(doc, 'doctype', null);
@@ -281,8 +377,8 @@
   const T = { HTMLInputElement: ['input'], HTMLFormElement: ['form'], HTMLAnchorElement: ['a'], HTMLImageElement: ['img'], HTMLScriptElement: ['script'], HTMLStyleElement: ['style'], HTMLTemplateElement: ['template'], HTMLButtonElement: ['button'], HTMLSelectElement: ['select'], HTMLTextAreaElement: ['textarea'], HTMLCanvasElement: ['canvas'], HTMLVideoElement: ['video'], HTMLAudioElement: ['audio'], HTMLMediaElement: ['video', 'audio'], HTMLIFrameElement: ['iframe'], HTMLLinkElement: ['link'], HTMLMetaElement: ['meta'], HTMLBodyElement: ['body'], HTMLHeadElement: ['head'], HTMLHtmlElement: ['html'], HTMLDivElement: ['div'], HTMLSpanElement: ['span'], HTMLParagraphElement: ['p'], HTMLLabelElement: ['label'], HTMLOptionElement: ['option'], HTMLTableElement: ['table'], HTMLUListElement: ['ul'], HTMLLIElement: ['li'], HTMLHeadingElement: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'], SVGElement: ['svg', 'path', 'g', 'circle', 'rect', 'use', 'line', 'polygon', 'polyline', 'ellipse', 'defs', 'symbol'] };
   for (const k of Object.keys(T)) tagClass(k, T[k]);
   def(g, 'NodeList', class NodeList {}); def(g, 'HTMLCollection', class HTMLCollection {}); def(g, 'DOMTokenList', class DOMTokenList {}); def(g, 'Comment', class Comment extends g.Node {});
-  def(g, 'DocumentFragment', class DocumentFragment extends g.Node {}); def(g, 'ShadowRoot', class ShadowRoot extends g.Node {});
-  def(g, 'Range', class Range {}); def(g, 'Selection', class Selection {}); def(g, 'CSSStyleSheet', class CSSStyleSheet { constructor() { this.cssRules = []; } insertRule() { return 0; } deleteRule() {} replace() { return Promise.resolve(this); } replaceSync() {} });
+  def(g, 'ShadowRoot', class ShadowRoot extends g.Node {});
+  def(g, 'Selection', class Selection {}); def(g, 'CSSStyleSheet', class CSSStyleSheet { constructor() { this.cssRules = []; } insertRule() { return 0; } deleteRule() {} replace() { return Promise.resolve(this); } replaceSync() {} });
   def(g, 'DOMException', class DOMException extends Error { constructor(m, n) { super(m); this.name = n || 'Error'; this.code = 0; } });
   def(g, 'Image', function Image(w, h) { const i = doc.createElement('img'); if (w) i.setAttribute('width', w); if (h) i.setAttribute('height', h); return i; });
   def(g, 'Option', function Option(t, v) { const o = doc.createElement('option'); if (t !== undefined) o.textContent = t; if (v !== undefined) o.setAttribute('value', v); return o; });

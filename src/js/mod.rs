@@ -4,6 +4,8 @@
 //! document; `prelude.js` builds the DOM API (Element, Node, events, timers,
 //! console, location, ...) on top of it.
 
+mod wasm;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
@@ -42,6 +44,7 @@ struct Host {
     sheets: Rc<Vec<Stylesheet>>,
     ua: Option<Rc<Stylesheet>>,
     styles: Option<(u64, Rc<Styles>)>,
+    layout: Option<(u64, Option<Rc<crate::layout::LayoutBox>>)>,
 }
 
 /// Which stylesheets does the page have right now? (inline text and link targets)
@@ -86,6 +89,94 @@ fn script_styles(h: &mut Host, now: f64) -> (Rc<Styles>, Rc<Vec<Stylesheet>>) {
         a.flush(&h.dom, &styles, &h.sheets, now);
     }
     (styles, h.sheets.clone())
+}
+
+thread_local! {
+    /// Fonts for script-side layout, loaded the first time a script asks for geometry.
+    static FONTS: RefCell<Option<Option<crate::font::FontSystem>>> = const { RefCell::new(None) };
+}
+
+/// Layout of the script's DOM (cached per revision) for geometry queries. Images are not loaded here,
+/// so boxes that depend on an image's natural size are measured without it.
+fn script_layout(h: &mut Host, now: f64) -> Option<Rc<crate::layout::LayoutBox>> {
+    let (styles, _) = script_styles(h, now);
+    if let Some((rev, l)) = &h.layout {
+        if *rev == h.rev {
+            return l.clone();
+        }
+    }
+    let built = FONTS.with(|f| {
+        let mut f = f.borrow_mut();
+        let fonts = f.get_or_insert_with(|| crate::font::FontSystem::load_system().ok()).as_ref()?;
+        crate::layout::layout_document(&h.dom, &styles, fonts, &crate::layout::Resources::default(), h.vw, h.vh)
+    });
+    let built = built.map(Rc::new);
+    h.layout = Some((h.rev, built.clone()));
+    built
+}
+
+fn is_descendant(dom: &Dom, mut n: usize, anc: usize) -> bool {
+    loop {
+        if n == anc {
+            return true;
+        }
+        match dom.parent(n) {
+            Some(p) => n = p,
+            None => return false,
+        }
+    }
+}
+
+fn union(a: Option<crate::layout::Rect>, b: crate::layout::Rect) -> Option<crate::layout::Rect> {
+    Some(match a {
+        None => b,
+        Some(a) => {
+            let (x0, y0, x1, y1) = (a.x.min(b.x), a.y.min(b.y), (a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+            crate::layout::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        }
+    })
+}
+
+/// The element's own box if it has one.
+fn find_box(b: &crate::layout::LayoutBox, id: usize) -> Option<&crate::layout::LayoutBox> {
+    use crate::layout::Frag;
+    if b.node == Some(id) {
+        return Some(b);
+    }
+    for c in b.children.iter().chain(b.abs_children.iter()) {
+        if let Some(f) = find_box(c, id) {
+            return Some(f);
+        }
+    }
+    for l in &b.lines {
+        for f in &l.frags {
+            if let Frag::Atomic(ab) = f {
+                if let Some(x) = find_box(ab, id) {
+                    return Some(x);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inline elements have no box: cover the line boxes of the text inside them.
+fn inline_rect(b: &crate::layout::LayoutBox, dom: &Dom, id: usize, acc: &mut Option<crate::layout::Rect>) {
+    use crate::layout::Frag;
+    for l in &b.lines {
+        for f in &l.frags {
+            match f {
+                Frag::Text(t) if t.node.is_some_and(|n| is_descendant(dom, n, id)) => {
+                    *acc = union(*acc, crate::layout::Rect { x: t.x, y: l.y, w: t.width, h: l.height });
+                }
+                Frag::Atomic(ab) => inline_rect(ab, dom, id, acc),
+                _ => {}
+            }
+        }
+    }
+    for c in b.children.iter().chain(b.abs_children.iter()) {
+        inline_rect(c, dom, id, acc);
+    }
 }
 
 fn computed_value(s: &ComputedStyle, prop: &str) -> Option<String> {
@@ -182,6 +273,11 @@ fn copy_node(dom: &mut Dom, id: NodeId, deep: bool) -> NodeId {
     n
 }
 
+/// `document.createDocumentFragment()` makes an element with this reserved tag; inserting it moves its children.
+fn is_fragment(dom: &Dom, id: usize) -> bool {
+    dom.tag(id) == Some("#document-fragment")
+}
+
 fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let op = arg_str(args, 0, ctx)?;
     if matches!(op.as_str(), "setText" | "setInner" | "append" | "remove" | "insertBefore" | "setAttr" | "removeAttr") {
@@ -202,6 +298,29 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             let now: f64 = arg_str(args, 1, ctx)?.parse().unwrap_or(0.0);
             with_host(|h| script_styles(h, now));
             return Ok(JsValue::undefined());
+        }
+        "rect" => {
+            // [x, y, w, h, border-top, border-right, border-bottom, border-left] in CSS px, or null
+            let id = arg_id(args, 1, ctx)? as usize;
+            let now: f64 = arg_str(args, 2, ctx)?.parse().unwrap_or(0.0);
+            return Ok(with_host(|h| {
+                if id >= h.dom.nodes.len() || h.dom.element(id).is_none() {
+                    return JsValue::null();
+                }
+                let Some(root) = script_layout(h, now) else { return JsValue::null() };
+                let (r, border) = match find_box(&root, id) {
+                    Some(b) if b.style.display != Display::None => (b.border_rect, b.border),
+                    _ => {
+                        let mut acc = None;
+                        inline_rect(&root, &h.dom, id, &mut acc);
+                        match acc {
+                            Some(r) => (r, [0.0; 4]),
+                            None => return JsValue::null(),
+                        }
+                    }
+                };
+                s(format!("[{},{},{},{},{},{},{},{}]", r.x, r.y, r.w, r.h, border[0], border[1], border[2], border[3]))
+            }));
         }
         "computed" => {
             let id = arg_id(args, 1, ctx)? as usize;
@@ -300,6 +419,7 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             "createEl" => s(dom.create_element(&a1s).to_string()),
             "createText" => s(dom.create_text(&a1s).to_string()),
             "nodeType" if valid(dom) => s(match dom.nodes[uid].data {
+                NodeData::Element(_) if is_fragment(dom, uid) => "11",
                 NodeData::Element(_) => "1",
                 NodeData::Text(_) => "3",
                 NodeData::Comment(_) => "8",
@@ -323,7 +443,14 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
                         p = dom.parent(x);
                     }
                     if !cyc {
-                        dom.append(uid, c as usize);
+                        if is_fragment(dom, c as usize) {
+                            // a fragment gives up its children and stays empty
+                            for ch in dom.children(c as usize).to_vec() {
+                                dom.append(uid, ch);
+                            }
+                        } else {
+                            dom.append(uid, c as usize);
+                        }
                     }
                 }
                 JsValue::undefined()
@@ -332,7 +459,14 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
                 let c = a2s.parse::<i64>().unwrap_or(-1);
                 let r = a3s.parse::<i64>().unwrap_or(-1);
                 if c >= 0 && (c as usize) < dom.nodes.len() {
-                    dom.insert_before(uid, c as usize, if r >= 0 { Some(r as usize) } else { None });
+                    let before = if r >= 0 { Some(r as usize) } else { None };
+                    if is_fragment(dom, c as usize) {
+                        for ch in dom.children(c as usize).to_vec() {
+                            dom.insert_before(uid, ch, before);
+                        }
+                    } else {
+                        dom.insert_before(uid, c as usize, before);
+                    }
                 }
                 JsValue::undefined()
             }
@@ -510,11 +644,13 @@ fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, so
         return None;
     }
     let dom = dom.take()?;
-    HOST.with(|h| *h.borrow_mut() = Some(Host { clock: 0.0, change_at: None, rev: 0, sheet_sig: (u64::MAX, String::new()), sheets: Rc::new(vec![]), ua: None, styles: None, anim: anim.clone(), dirty: false, dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
+    HOST.with(|h| *h.borrow_mut() = Some(Host { clock: 0.0, change_at: None, rev: 0, sheet_sig: (u64::MAX, String::new()), sheets: Rc::new(vec![]), ua: None, styles: None, layout: None, anim: anim.clone(), dirty: false, dom, log: log0, location: base.to_string(), vw: vp.0, vh: vp.1, pending_nav: None }));
     let mut ctx = Context::default();
     let _ = ctx.register_global_callable(js_string!("__native"), 1, NativeFunction::from_fn_ptr(native));
+    let _ = ctx.register_global_callable(js_string!("__wasm"), 1, NativeFunction::from_fn_ptr(wasm::native));
     eval(&mut ctx, "prelude", include_str!("prelude.js"));
     eval(&mut ctx, "prelude2", include_str!("prelude2.js"));
+    eval(&mut ctx, "prelude_wasm", include_str!("prelude_wasm.js"));
     for (name, code) in sources {
         eval(&mut ctx, name, code);
         let _ = ctx.run_jobs();
@@ -705,5 +841,136 @@ mod tests {
         let tick = js.tick().unwrap();
         assert!(tick.changed && tick.next_timer.is_none());
         assert_eq!(tick.dom.text_content(p), "fired");
+    }
+
+    fn probe(js: &str) -> String {
+        run(&format!("var o=document.getElementById('o');try{{o.textContent=JSON.stringify((()=>{{{js}}})())}}catch(e){{o.textContent='ERR '+e}}"))
+    }
+
+    #[test]
+    fn document_fragments_move_their_children() {
+        let r = probe("const h=document.createElement('div'),f=document.createDocumentFragment();f.appendChild(document.createElement('b'));f.appendChild(document.createElement('u'));h.appendChild(f);const g=document.createDocumentFragment();g.append(document.createElement('i'));h.insertBefore(g,h.firstChild);return [h.innerHTML,f.nodeType,f.childNodes.length,f.nodeName]");
+        assert_eq!(r, r##"["<i></i><b></b><u></u>",11,0,"#document-fragment"]"##);
+    }
+
+    #[test]
+    fn template_content_holds_parsed_children() {
+        let r = probe("const t=document.createElement('template');t.innerHTML='<p>x</p><p>y</p>';const c=t.content.cloneNode(true);return [t.content.nodeType,c.childNodes.length,t.childNodes.length,t.innerHTML]");
+        assert_eq!(r, r#"[11,2,0,"<p>x</p><p>y</p>"]"#);
+    }
+
+    #[test]
+    fn character_data_and_outer_html() {
+        let r = probe("const d=document.createElement('div');d.textContent='hello';const t=d.firstChild,tail=t.splitText(2);t.appendData('!');const p=document.createElement('div');p.innerHTML='<i>old</i>';p.firstChild.outerHTML='<b>new</b><u>x</u>';return [d.childNodes.length,t.data,tail.data,tail.length,p.innerHTML]");
+        assert_eq!(r, r#"[2,"he!","llo",3,"<b>new</b><u>x</u>"]"#);
+    }
+
+    #[test]
+    fn focus_tracks_the_active_element_and_fires_events() {
+        let r = probe("const e=document.createElement('input'),d=document.createElement('div');document.body.append(e,d);const ev=[];e.addEventListener('focus',()=>ev.push('focus'));e.addEventListener('blur',()=>ev.push('blur'));document.addEventListener('focusin',()=>ev.push('in'));e.focus();d.focus();const a=document.activeElement===e;e.blur();const b=document.activeElement===document.body;e.focus();e.remove();return [a,b,document.activeElement===document.body,ev]");
+        assert_eq!(r, r#"[true,true,true,["focus","in","blur","focus","in"]]"#);
+    }
+
+    #[test]
+    fn reflected_properties_write_attributes_and_form_data_reads_them() {
+        let r = probe("const f=document.createElement('form'),i=document.createElement('input');i.name='q';i.value='mimesis';i.disabled=false;f.appendChild(i);i.disabled=true;const hasAttr=i.hasAttribute('disabled');i.disabled=false;return [i.getAttribute('name'),hasAttr,i.hasAttribute('disabled'),new FormData(f).get('q')]");
+        assert_eq!(r, r#"["q",true,false,"mimesis"]"#);
+    }
+
+    #[test]
+    fn range_clones_extracts_and_surrounds_across_nodes() {
+        let r = probe("const d=document.createElement('div');d.innerHTML='<p>Hello <b>big</b> world</p><p>second</p>';const r=document.createRange();r.setStart(d.firstChild.firstChild,2);r.setEnd(d.lastChild.firstChild,3);const cl=[...r.cloneContents().childNodes].map(n=>n.outerHTML).join('');const s=r.toString();const before=d.innerHTML;const x=r.extractContents();return [cl,s,before===d.innerHTML,d.innerHTML,x.childNodes.length,r.collapsed]");
+        assert_eq!(r, r#"["<p>llo <b>big</b> world</p><p>sec</p>","llo big worldsec",false,"<p>He</p><p>ond</p>",2,true]"#);
+        let r = probe("const d=document.createElement('div');d.innerHTML='<i>a</i><i>b</i>';const r=document.createRange();r.selectNodeContents(d);const w=document.createElement('u');r.surroundContents(w);const q=document.createRange();q.setStart(d,1);q.setEnd(d,0);return [d.innerHTML,q.collapsed,r.commonAncestorContainer===d,r.compareBoundaryPoints(0,q)]");
+        assert_eq!(r, r#"["<u><i>a</i><i>b</i></u>",true,true,0]"#);
+    }
+
+    #[test]
+    fn geometry_comes_from_a_real_layout() {
+        let r = run("document.body.style.margin='0';\
+document.body.insertAdjacentHTML('beforeend','<div id=w style=\"position:absolute;left:0;top:0;width:300px\"><div id=box style=\"margin:10px 0 0 20px;padding:5px;border:2px solid #000;width:100px;height:30px\"></div><div id=hid style=\"display:none;width:50px\"></div><p id=txt style=\"margin:0\">hello <span id=sp>inline words</span> end</p></div>');\
+var q=id=>document.getElementById(id),b=q('box').getBoundingClientRect(),ab=document.createElement('div');ab.style.cssText='position:absolute;left:7px;top:9px;width:40px;height:20px';document.body.appendChild(ab);\
+var a=ab.getBoundingClientRect(),sp=q('sp').getBoundingClientRect(),det=document.createElement('div').getBoundingClientRect();\
+q('o').textContent=JSON.stringify([[b.x,b.y,b.width,b.height],[q('box').offsetWidth,q('box').offsetHeight,q('box').clientWidth,q('box').clientHeight,q('box').clientLeft],[a.x,a.y,a.width,a.height],q('hid').getBoundingClientRect().width,q('hid').offsetHeight,sp.width>40&&sp.height>8&&sp.x>20,det.width,document.documentElement.clientWidth]);");
+        assert_eq!(r, "[[20,10,114,44],[114,44,110,40,2],[7,9,40,20],0,0,true,0,800]");
+    }
+
+    /// JS source for a `Uint8Array` holding the assembled module.
+    fn wasm(wat_src: &str) -> String {
+        let b = wat::parse_str(wat_src).expect("valid wat");
+        format!("new Uint8Array([{}])", b.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))
+    }
+
+    #[test]
+    fn webassembly_calls_exports_with_every_numeric_type() {
+        let m = wasm(r#"(module
+            (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+            (func (export "mul") (param i64 i64) (result i64) local.get 0 local.get 1 i64.mul)
+            (func (export "sqrt") (param f64) (result f64) local.get 0 f64.sqrt)
+            (func (export "swap") (param i32 i32) (result i32 i32) local.get 1 local.get 0)
+            (func (export "nop")))"#);
+        let r = probe(&format!("const i=new WebAssembly.Instance(new WebAssembly.Module({m})),e=i.exports;return [e.add(2,3),e.add(2147483647,1),String(e.mul(3n,4n)),e.sqrt(2).toFixed(4),e.swap(1,2),e.nop(),e.add.length,typeof WebAssembly.Module.exports(new WebAssembly.Module({m}))[0].name]"));
+        assert_eq!(r, r#"[5,-2147483648,"12","1.4142",[2,1],null,2,"string"]"#.replace("null", "null"));
+    }
+
+    #[test]
+    fn imports_call_js_and_see_memory() {
+        let m = wasm(r#"(module (import "env" "log" (func $log (param i32 i32) (result i32)))
+            (memory (export "mem") 1) (data (i32.const 16) "hi there")
+            (func (export "run") (result i32) (call $log (i32.const 16) (i32.const 8))))"#);
+        let r = probe(&format!("let seen='',inst;const mod=new WebAssembly.Module({m});inst=new WebAssembly.Instance(mod,{{env:{{log:(p,l)=>{{seen=String.fromCharCode(...new Uint8Array(inst.exports.mem.buffer,p,l));return 42}}}}}});return [inst.exports.run(),seen]"));
+        assert_eq!(r, r#"[42,"hi there"]"#);
+    }
+
+    #[test]
+    fn js_and_wasm_see_each_others_memory_writes() {
+        let m = wasm(r#"(module (memory (export "mem") 1)
+            (func (export "sum") (param i32 i32) (result i32) (local $s i32)
+              (block $done (loop $l (br_if $done (i32.eqz (local.get 1)))
+                (local.set $s (i32.add (local.get $s) (i32.load8_u (local.get 0))))
+                (local.set 0 (i32.add (local.get 0) (i32.const 1))) (local.set 1 (i32.sub (local.get 1) (i32.const 1))) (br $l))) (local.get $s))
+            (func (export "fill") (param i32 i32 i32) (loop $l (if (local.get 1) (then
+                (i32.store8 (local.get 0) (local.get 2)) (local.set 0 (i32.add (local.get 0) (i32.const 1))) (local.set 1 (i32.sub (local.get 1) (i32.const 1))) (br $l))))))"#);
+        let r = probe(&format!("const e=new WebAssembly.Instance(new WebAssembly.Module({m})).exports,b=new Uint8Array(e.mem.buffer);b.set([1,2,3,4],100);const s=e.sum(100,4);e.fill(200,3,9);return [s,Array.from(new Uint8Array(e.mem.buffer,198,6)),e.mem.buffer===e.mem.buffer]"));
+        assert_eq!(r, "[10,[0,0,9,9,9,0],true]");
+    }
+
+    #[test]
+    fn memory_growth_detaches_old_buffers() {
+        let m = wasm(r#"(module (memory (export "mem") 1 4) (func (export "grow") (result i32) (memory.grow (i32.const 1))))"#);
+        let r = probe(&format!("const e=new WebAssembly.Instance(new WebAssembly.Module({m})).exports;const a=e.mem.buffer;const old=e.grow();const b=e.mem.buffer;const old2=e.mem.grow(1);let err='';try{{e.mem.grow(9)}}catch(x){{err=x.name}}return [old,a.byteLength,b.byteLength,e.mem.buffer.byteLength,old2,err]"));
+        // `b` was the buffer after the wasm-side grow; `mem.grow(1)` then detached it
+        assert_eq!(r, r#"[1,0,0,196608,2,"RangeError"]"#);
+    }
+
+    #[test]
+    fn traps_limits_and_bad_modules_raise_the_right_errors() {
+        let m = wasm(r#"(module (func (export "boom") unreachable) (func (export "spin") (loop $l (br $l))) (func (export "div") (param i32) (result i32) (i32.div_u (i32.const 1) (local.get 0))))"#);
+        let r = probe(&format!("const e=new WebAssembly.Instance(new WebAssembly.Module({m})).exports,n=f=>{{try{{f();return 'none'}}catch(x){{return x.name+':'+(x instanceof WebAssembly.RuntimeError)}}}};let spin='';try{{e.spin()}}catch(x){{spin=/limit/.test(x.message)}}let bad='';try{{new WebAssembly.Module(new Uint8Array([1,2,3]))}}catch(x){{bad=x.name+(x instanceof WebAssembly.CompileError)}}return [n(()=>e.boom()),n(()=>e.div(0)),spin,bad,WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0])),WebAssembly.validate(new Uint8Array([1,2,3])),WebAssembly.validate('(module)'.length?new Uint8Array(0):0),e.div(1)]"));
+        assert_eq!(r, r#"["RuntimeError:true","RuntimeError:true",true,"CompileErrortrue",true,false,false,1]"#);
+    }
+
+    #[test]
+    fn link_errors_and_js_exceptions_in_imports() {
+        let m = wasm(r#"(module (import "env" "f" (func $f)) (func (export "go") (call $f)))"#);
+        let r = probe(&format!("const mod=new WebAssembly.Module({m});const kind=f=>{{try{{f();return 'none'}}catch(x){{return x.name}}}};const a=kind(()=>new WebAssembly.Instance(mod));const b=kind(()=>new WebAssembly.Instance(mod,{{}}));const c=kind(()=>new WebAssembly.Instance(mod,{{env:{{f:1}}}}));let msg='';const i=new WebAssembly.Instance(mod,{{env:{{f(){{throw new Error('boom')}}}}}});try{{i.exports.go()}}catch(x){{msg=x.message+':'+x.constructor.name}}return [a,b,c,msg,JSON.stringify(WebAssembly.Module.imports(mod))]"));
+        assert_eq!(r, r#"["TypeError","TypeError","LinkError","boom:Error","[{\"module\":\"env\",\"name\":\"f\",\"kind\":\"function\"}]"]"#);
+    }
+
+    #[test]
+    fn globals_and_shared_memory_work_across_instances() {
+        let a = wasm(r#"(module (memory (export "mem") 1) (global (export "counter") (mut i32) (i32.const 7)) (global (export "k") i32 (i32.const 3))
+            (func (export "bump") (global.set 0 (i32.add (global.get 0) (i32.const 1)))))"#);
+        let b = wasm(r#"(module (import "x" "mem" (memory 1)) (import "x" "g" (global (mut i32))) (import "x" "c" (global i32))
+            (func (export "peek") (result i32) (i32.load (i32.const 0))) (func (export "g") (result i32) (global.get 0)) (func (export "c") (result i32) (global.get 1)))"#);
+        let r = probe(&format!("const A=new WebAssembly.Instance(new WebAssembly.Module({a})).exports;A.bump();const before=A.counter.value;A.counter.value=40;new Uint32Array(A.mem.buffer)[0]=123456;const B=new WebAssembly.Instance(new WebAssembly.Module({b}),{{x:{{mem:A.mem,g:A.counter,c:77}}}}).exports;let imm='';try{{A.k.value=1}}catch(x){{imm=x.name}}const own=new WebAssembly.Global({{value:'i64',mutable:true}},5n);own.value=9n;return [before,A.k.value,B.peek(),B.g(),B.c(),imm,String(own.value),A.mem===A.mem]"));
+        assert_eq!(r, r#"[8,3,123456,40,77,"TypeError","9",true]"#);
+    }
+
+    #[test]
+    fn promise_api_instantiates_and_rejects() {
+        let m = wasm(r#"(module (func (export "two") (result i32) (i32.const 2)))"#);
+        let r = run(&format!("var out=[];WebAssembly.instantiate({m}).then(r=>{{out.push(r.instance.exports.two(),r.module instanceof WebAssembly.Module);return WebAssembly.instantiate(r.module)}}).then(i=>{{out.push(i instanceof WebAssembly.Instance);return WebAssembly.compile(new Uint8Array([9]))}}).catch(e=>out.push(e.name)).then(()=>document.getElementById('o').textContent=JSON.stringify(out));"));
+        assert_eq!(r, r#"[2,true,true,"CompileError"]"#);
     }
 }
