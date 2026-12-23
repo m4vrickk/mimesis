@@ -238,7 +238,7 @@ fn tint(img: &Image, c: crate::css::Color) -> Arc<Image> {
     Arc::new(Image { w: img.w, h: img.h, rgba })
 }
 
-fn decode_image(bytes: &[u8]) -> Option<Arc<Image>> {
+pub(crate) fn decode_image(bytes: &[u8]) -> Option<Arc<Image>> {
     if looks_like_svg(bytes) {
         return decode_svg(bytes);
     }
@@ -476,7 +476,7 @@ pub fn render_html(html_src: &str, base: &Url, opts: RenderOptions, fonts: &Font
     let title = dom0.find_by_tag("title").map(|t| dom0.text_content(t).trim().to_string()).unwrap_or_default();
     let spare = js.is_none().then(|| Arc::new(dom0.clone()));
     let key = layout_key(&anim, spare.as_ref().map_or(res.rev, |d| Arc::as_ptr(d) as usize as u64));
-    let mut r = render_dom(dom0, base, opts, fonts, title, log, &anim, Some(key));
+    let mut r = render_dom(dom0, base, opts, fonts, title, log, &anim, Some(key), &res.canvases);
     r.js = js;
     r.next_timer = res.next_timer;
     r.schedule_frames(spare);
@@ -510,7 +510,7 @@ pub fn render_frame_at(dom: &Arc<Dom>, base: &str, prev_log: Vec<String>, opts: 
     crate::anim::lock(&anim).advance(now_ms);
     let title = dom.find_by_tag("title").map(|t| dom.text_content(t).trim().to_string()).unwrap_or_default();
     let key = layout_key(&anim, Arc::as_ptr(dom) as usize as u64);
-    let mut r = render_dom((**dom).clone(), &base, opts, fonts, title, prev_log, &anim, Some(key));
+    let mut r = render_dom((**dom).clone(), &base, opts, fonts, title, prev_log, &anim, Some(key), &HashMap::new());
     r.schedule_frames(Some(dom.clone()));
     r
 }
@@ -588,7 +588,7 @@ fn patch_styles(b: &mut layout::LayoutBox, map: &HashMap<NodeId, Rc<style::Compu
     }
 }
 
-pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>, anim: &crate::anim::SharedAnim, key: Option<u64>) -> Rendered {
+pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSystem, title: String, mut log: Vec<String>, anim: &crate::anim::SharedAnim, key: Option<u64>, canvases: &HashMap<NodeId, Arc<Image>>) -> Rendered {
     let mut opts = opts;
     let t0 = std::time::Instant::now();
     let mut last = t0;
@@ -644,6 +644,8 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
     } else {
     // images
     let mut res = Resources::default();
+    // bitmaps scripts have drawn on <canvas> elements
+    res.node_images.extend(canvases.iter().map(|(n, i)| (*n, i.clone())));
     let mut cache: HashMap<String, Option<Arc<Image>>> = HashMap::new();
     let mut fetched = 0;
     let mut get = |src: &str, log: &mut Vec<String>| -> Option<Arc<Image>> {
@@ -1020,6 +1022,29 @@ s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(
         assert_eq!(run(&width), 0, "animating width must relayout");
     }
 
+    #[test]
+    fn canvas_drawing_is_painted_into_the_page() {
+        let html = "<body style=margin:0><canvas id=c width=100 height=50></canvas><canvas width=40 height=20 style='display:block'></canvas><script>\
+const x=document.getElementById('c').getContext('2d');x.fillStyle='#000';x.fillRect(0,0,50,50);x.fillStyle='#f00';x.fillRect(50,0,50,25);</script></body>";
+        let r = render(html, 400, 1.0);
+        // left half black, upper right red, lower right transparent (page white)
+        assert_eq!((dark_at(&r, 10, 10), dark_at(&r, 70, 40)), (255, 0));
+        let px = |x: u32, y: u32| -> [u8; 3] { let i = ((y * r.canvas.w + x) * 4) as usize; [r.canvas.data[i], r.canvas.data[i + 1], r.canvas.data[i + 2]] };
+        assert_eq!(px(70, 10), [255, 0, 0]);
+        // the inline canvas is 100 wide x 50 tall, so the second canvas starts on the next line
+        assert_eq!(px(70, 40), [255, 255, 255]);
+    }
+
+    #[test]
+    fn canvas_default_size_and_css_scaling_keep_the_aspect_ratio() {
+        let html = "<body style=margin:0><canvas id=a style='display:block'></canvas><canvas id=b width=200 height=100 style='display:block;width:100px'></canvas>\
+<script>const g=id=>document.getElementById(id).getContext('2d');g('a').fillStyle='#000';g('a').fillRect(0,0,300,150);g('b').fillStyle='#000';g('b').fillRect(0,0,200,100);</script></body>";
+        let r = render(html, 400, 1.0);
+        // a: 300x150 default; b: scaled to 100px wide, so 50 tall, directly below
+        assert_eq!((dark_at(&r, 299, 149), dark_at(&r, 301, 10)), (255, 0));
+        assert_eq!((dark_at(&r, 99, 150 + 49), dark_at(&r, 101, 160), dark_at(&r, 50, 150 + 51)), (255, 0, 0));
+    }
+
     fn render_dom_text(html: &str) -> String {
         let dom = crate::html::parse(html);
         let res = crate::js::run_scripts(dom, &Url::parse("https://site.test/").unwrap(), (800.0, 600.0));
@@ -1152,7 +1177,7 @@ pub fn render_update(reply: crate::js::EventReply, base: &str, prev_log: Vec<Str
         log.drain(..log.len() - 200);
     }
     let key = layout_key(&anim, reply.rev);
-    let mut r = render_dom(reply.dom, &base, opts, fonts, title, log, &anim, Some(key));
+    let mut r = render_dom(reply.dom, &base, opts, fonts, title, log, &anim, Some(key), &reply.canvases);
     r.js = Some(js);
     r.next_timer = reply.next_timer;
     r.schedule_frames(None);

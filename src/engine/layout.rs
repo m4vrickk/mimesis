@@ -456,16 +456,22 @@ impl<'a> Layouter<'a> {
         let el = self.dom.element(node).unwrap();
         let z = crate::style::zoom();
         let attr_px = |n: &str| el.attr(n).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).map(|v| v * z);
-        let nat = self.res.node_images.get(&node).map(|i| (i.w as f32 * z, i.h as f32 * z));
+        let is_canvas = el.tag == "canvas";
+        // a canvas is as big as its bitmap attributes say (300x150 by default); CSS sizes keep that ratio
+        let nat = if is_canvas {
+            Some((attr_px("width").unwrap_or(300.0 * z), attr_px("height").unwrap_or(150.0 * z)))
+        } else {
+            self.res.node_images.get(&node).map(|i| (i.w as f32 * z, i.h as f32 * z))
+        };
         let mut w = s.width.resolve(avail);
         let mut h = s.height.resolve(self.cb_h.unwrap_or(0.0));
         if s.height.resolve(0.0).is_none() && !matches!(s.height, Length::Auto) && self.cb_h.is_none() {
             h = None;
         }
-        if w.is_none() {
+        if w.is_none() && !is_canvas {
             w = attr_px("width");
         }
-        if h.is_none() {
+        if h.is_none() && !is_canvas {
             h = attr_px("height");
         }
         let ratio = match (nat, w, h) {
@@ -719,7 +725,7 @@ impl<'a> Layouter<'a> {
                 let (_, ch) = self.replaced_content_size(node, s, self.cur_cw.max(border_w));
                 let h = force_h.unwrap_or(ch + vpad);
                 b.border_rect = Rect { x, y, w: border_w, h };
-                b.replaced = if el.tag == "img" && self.res.node_images.contains_key(&node) { Replaced::Image } else { Replaced::Placeholder };
+                b.replaced = if el.tag == "canvas" || (el.tag == "img" && self.res.node_images.contains_key(&node)) { Replaced::Image } else { Replaced::Placeholder };
                 b.image = self.res.node_images.get(&node).cloned();
                 if el.tag == "img" && b.image.is_none() {
                     b.replaced = Replaced::Placeholder;
