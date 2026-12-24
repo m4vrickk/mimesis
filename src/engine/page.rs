@@ -789,7 +789,7 @@ fn esc(s: &str) -> String {
 }
 
 fn message_page(title: &str, body: &str) -> String {
-    format!("<!doctype html><html><head><title>{t}</title><style>body{{font-family:sans-serif;margin:0;background:#f7f7f9;color:#1c1c28}}main{{max-width:640px;margin:80px auto;padding:0 24px}}h1{{font-size:26px}}.box{{background:#fff;border:1px solid #e0e2ea;border-radius:8px;padding:14px 18px}}</style></head><body><main><h1>{t}</h1><div class=box>{b}</div></main></body></html>", t = esc(title), b = body)
+    format!("<!doctype html><html><head><title>{t}</title><style>body{{font-family:sans-serif;margin:0;background:#181819;color:#f0f0ec}}main{{max-width:640px;margin:80px auto;padding:0 24px}}h1{{font-size:26px}}a{{color:#e0b27c}}.box{{background:#242425;border:1px solid #48484a;border-radius:8px;padding:14px 18px}}</style></head><body><main><h1>{t}</h1><div class=box>{b}</div></main></body></html>", t = esc(title), b = body)
 }
 
 /// Resolve an address-bar string (URL, about:, view-source:, file path, calculation, search) and render it.

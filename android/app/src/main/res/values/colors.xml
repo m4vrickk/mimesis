@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#15141A</color>
+    <!-- Mimesis palette: graphite with one warm accent -->
+    <color name="ic_launcher_background">#181819</color>
+    <color name="mimesis_graphite">#181819</color>
+    <color name="mimesis_surface">#252526</color>
+    <color name="mimesis_text">#F0F0EC</color>
+    <color name="mimesis_accent">#DDA86A</color>
 </resources>

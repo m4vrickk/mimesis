@@ -39,9 +39,11 @@ fn main() {
     ph.render().save_png(&format!("{}/phone.png", out)).unwrap();
     // open the menu (tap the three dots) and the tab switcher
     ph.handle(Input::Click { x: 832.0, y: 160.0, mods: Mods::default(), middle: false });
+    settle(&ph); // menus fade in; capture the settled frame
     ph.render().save_png(&format!("{}/phone_menu.png", out)).unwrap();
     ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
     ph.handle(Input::Click { x: 730.0, y: 160.0, mods: Mods::default(), middle: false });
+    settle(&ph);
     ph.render().save_png(&format!("{}/phone_tabs.png", out)).unwrap();
     ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
     ph.handle(Input::Key { key: Key::Back, mods: Mods::default() });
@@ -49,4 +51,10 @@ fn main() {
     for c in "rust lang".chars() { ph.handle(Input::Char { c, mods: Mods::default() }); }
     ph.render().save_png(&format!("{}/phone_kb.png", out)).unwrap();
     println!("ok");
+}
+
+/// Draw one frame (which starts an overlay fade) and wait for the fade to finish.
+fn settle(app: &App) {
+    let _ = app.render();
+    std::thread::sleep(std::time::Duration::from_millis(250));
 }
