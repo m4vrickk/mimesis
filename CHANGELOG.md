@@ -22,6 +22,7 @@
 - Contributor docs, issue forms and security policy.
 
 ### Fixed
+- Links laid out as blocks, such as settings rows, respond to a tap anywhere on them.
 - `history.back()` goes back instead of searching the web for "mimi:back".
 - A background tab's script can no longer navigate the tab on screen.
 - Zoom now applies to local and built-in pages, keeps your place and does not re-download the page.

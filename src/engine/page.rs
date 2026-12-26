@@ -169,6 +169,13 @@ fn collect_nodes(dom: &Dom, b: &layout::LayoutBox, out: &mut Vec<NodeRect>) {
 }
 
 fn collect_hits(dom: &Dom, base: &Url, b: &layout::LayoutBox, links: &mut Vec<LinkRect>, words: &mut Vec<WordRect>) {
+    // a link laid out as a box (a row, a tile) is clickable all over, not only on its text.
+    // Pushed before the children, so anything more specific inside still wins.
+    if let Some(n) = b.node.filter(|&n| dom.tag(n) == Some("a")) {
+        if let Some(h) = link_for(dom, n, base) {
+            links.push(LinkRect { rect: b.border_rect, href: h });
+        }
+    }
     if b.replaced != layout::Replaced::No {
         if let Some(h) = b.node.and_then(|n| link_for(dom, n, base)) {
             links.push(LinkRect { rect: b.border_rect, href: h });

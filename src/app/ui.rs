@@ -215,11 +215,18 @@ fn favicon_url(page: &str) -> Option<url::Url> {
     u.join("/favicon.ico").ok()
 }
 
+/// Sharpest first: the home screen icon is far larger than the classic favicon.
+fn download_icon(favicon: &url::Url) -> Option<String> {
+    let large = favicon.join("/apple-touch-icon.png").ok()?;
+    [&large, favicon].into_iter().find_map(|u| crate::net::fetch(u).ok().and_then(|r| icon_data_url(&r.bytes)))
+}
+
 /// A small PNG `data:` address for a downloaded icon, or `None` if it is not an image.
 fn icon_data_url(bytes: &[u8]) -> Option<String> {
     let img = page::decode_image(bytes)?;
     let rgba = image::RgbaImage::from_raw(img.w, img.h, img.rgba.clone())?;
-    let small = image::imageops::thumbnail(&rgba, 64, 64);
+    // smooth resampling: the engine's own scaling looks blocky on tiny icons
+    let small = image::imageops::resize(&rgba, 96, 96, image::imageops::FilterType::CatmullRom);
     let mut png = std::io::Cursor::new(Vec::new());
     small.write_to(&mut png, image::ImageFormat::Png).ok()?;
     let encoded: String = png.into_inner().iter().map(|b| format!("%{b:02X}")).collect();
@@ -749,13 +756,13 @@ impl App {
                     let letter = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
                     let icon = favicon_url(&url).and_then(|u| self.icons.get(u.as_str()).cloned().flatten());
                     let face = match icon {
-                        Some(src) => format!("<div class=ic><img src=\"{src}\" width=32 height=32></div>"),
+                        Some(src) => format!("<div class=\"ic pic\"><img src=\"{src}\" width=28 height=28></div>"),
                         None => format!("<div class=ic>{}</div>", esc(&letter)),
                     };
                     tiles.push_str(&format!("<a class=tile href=\"{u}\">{face}<div class=nm>{n}</div></a>", u = esc(&url), n = esc(&name.chars().take(14).collect::<String>())));
                 }
                 let shortcuts = if tiles.is_empty() { "<p class=hint>Sites you visit and bookmark show up here.</p>".to_string() } else { format!("<div class=grid>{}</div>", tiles) };
-                Some(format!("<!doctype html><html><head><title>New tab</title><style>body{{font-family:sans-serif;margin:0;background:#121212;color:#e8e8e8}}main{{max-width:520px;margin:0 auto;padding:48px 16px 24px;text-align:center}}.logo{{font-size:54px;font-weight:bold;color:#e8e8e8;margin:36px 0 4px}}.search{{display:block;margin:24px 0 32px;padding:16px 22px;border-radius:28px;background:#2d2d2d;color:#9a9a9a;text-align:left;text-decoration:none}}.grid{{display:flex;flex-wrap:wrap;justify-content:center}}.tile{{display:block;width:25%;box-sizing:border-box;padding:8px 2px;text-decoration:none;color:#e8e8e8}}.ic{{width:56px;height:56px;line-height:56px;margin:0 auto 8px;border-radius:28px;background:#2d2d2d;font-size:24px;font-weight:bold;color:#e8e8e8}}.ic img{{display:block;margin:0 auto;padding-top:12px}}.nm{{font-size:12px;color:#9a9a9a}}.hint{{color:#9a9a9a}}h2{{font-size:14px;color:#9a9a9a;text-align:left;margin:0 0 10px}}</style></head><body><main><div class=logo>Mimi</div><a class=search href=\"mimi:focus-address\">Search or type URL</a>{}</main></body></html>", shortcuts))
+                Some(format!("<!doctype html><html><head><title>New tab</title><style>body{{font-family:sans-serif;margin:0;background:#121212;color:#e8e8e8}}main{{max-width:520px;margin:0 auto;padding:48px 16px 24px;text-align:center}}.logo{{font-size:54px;font-weight:bold;color:#e8e8e8;margin:36px 0 4px}}.search{{display:block;margin:24px 0 32px;padding:16px 22px;border-radius:28px;background:#2d2d2d;color:#9a9a9a;text-align:left;text-decoration:none}}.grid{{display:flex;flex-wrap:wrap;justify-content:center}}.tile{{display:block;width:25%;box-sizing:border-box;padding:8px 2px;text-decoration:none;color:#e8e8e8}}.ic{{width:56px;height:56px;line-height:56px;margin:0 auto 8px;border-radius:28px;background:#2d2d2d;font-size:24px;font-weight:bold;color:#e8e8e8}}.pic{{background:#e8e8e8}}.pic img{{display:block;margin:0 auto;padding-top:14px}}.nm{{font-size:12px;color:#9a9a9a}}.hint{{color:#9a9a9a}}h2{{font-size:14px;color:#9a9a9a;text-align:left;margin:0 0 10px}}</style></head><body><main><div class=logo>Mimi</div><a class=search href=\"mimi:focus-address\">Search or type URL</a>{}</main></body></html>", shortcuts))
             }
             "about:settings" => Some(self.settings_html()),
             "about:bookmarks" => {
@@ -855,7 +862,7 @@ impl App {
             self.icons_pending += 1;
             let tx = self.icon_tx.clone();
             thread::spawn(move || {
-                let data = crate::net::fetch(&icon).ok().and_then(|r| icon_data_url(&r.bytes));
+                let data = download_icon(&icon);
                 let _ = tx.send((key, data));
             });
         }
@@ -2430,8 +2437,23 @@ document.getElementById('q').addEventListener('input',function(e){document.getEl
         image::RgbaImage::from_pixel(128, 128, image::Rgba([255, 0, 0, 255])).write_to(&mut ico, image::ImageFormat::Png).unwrap();
         let data = icon_data_url(ico.get_ref()).unwrap();
         let loaded = crate::net::fetch(&url::Url::parse(&data).unwrap()).unwrap();
-        assert_eq!(page::decode_image(&loaded.bytes).unwrap().w, 64);
+        assert_eq!(page::decode_image(&loaded.bytes).unwrap().w, 96);
         assert!(icon_data_url(b"<html>not found</html>").is_none());
+    }
+
+    #[test]
+    fn a_tap_anywhere_on_a_settings_row_works() {
+        let (mut app, dir) = temp_app("row");
+        app.handle(Input::Resize { w: 720, h: 1600, scale: 2.0 });
+        app.go("about:settings");
+        app.wait_idle(8000);
+        let id = app.browser.tab().id;
+        let row = app.pages[&id].rendered.borrow().links.iter().find(|l| l.href == "mimi:settings/search/g").expect("Google row").rect;
+        assert!(row.w > 500.0, "row is only {} wide", row.w);
+        let y = app.content_top() + row.y + row.h / 2.0;
+        app.handle(Input::Click { x: row.right() - 10.0, y, mods: Mods::default(), middle: false });
+        assert_eq!(app.browser.search, "g");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
