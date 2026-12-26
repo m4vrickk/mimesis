@@ -193,17 +193,33 @@ struct PageView {
 // Theme
 // ---------------------------------------------------------------------------
 
-const BG: Color = Color { r: 21, g: 20, b: 26, a: 255 };
-const TOOLBAR: Color = Color { r: 28, g: 27, b: 34, a: 255 };
-const TEXT: Color = Color { r: 251, g: 251, b: 254, a: 255 };
-const MUTED: Color = Color { r: 166, g: 166, b: 182, a: 255 };
-const ACCENT: Color = Color { r: 135, g: 165, b: 255, a: 255 };
-const FIELD: Color = Color { r: 43, g: 42, b: 51, a: 255 };
-const FIELD_HI: Color = Color { r: 66, g: 65, b: 77, a: 255 };
-const SURFACE: Color = Color { r: 35, g: 34, b: 42, a: 255 };
-const SEL: Color = Color { r: 58, g: 78, b: 140, a: 255 };
+/// how long menus and the tab switcher take to fade in: noticeable, never in the way
+const OVERLAY_FADE: f32 = 0.16;
+
+/// Blend `dst` toward `base` inside `r`: `t` = 1 keeps `dst`, 0 shows `base`.
+fn mix_region(dst: &mut Canvas, base: &Canvas, r: Rect, t: f32) {
+    let (x0, x1) = (r.x.floor().max(0.0) as usize, (r.x + r.w).ceil().min(dst.w as f32) as usize);
+    let (y0, y1) = (r.y.floor().max(0.0) as usize, (r.y + r.h).ceil().min(dst.h as f32) as usize);
+    for y in y0..y1 {
+        let row = (y * dst.w as usize + x0) * 4..(y * dst.w as usize + x1) * 4;
+        for (d, b) in dst.data[row.clone()].iter_mut().zip(&base.data[row]) {
+            *d = (*b as f32 + (*d as f32 - *b as f32) * t).round() as u8;
+        }
+    }
+}
+
+const BG: Color = Color { r: 24, g: 24, b: 25, a: 255 };
+const TOOLBAR: Color = Color { r: 37, g: 37, b: 38, a: 255 };
+const TEXT: Color = Color { r: 240, g: 240, b: 236, a: 255 };
+const MUTED: Color = Color { r: 158, g: 157, b: 152, a: 255 };
+/// the one warm accent: loading bar, focus rings, starred/active icons, primary buttons
+const ACCENT: Color = Color { r: 221, g: 168, b: 106, a: 255 };
+const FIELD: Color = Color { r: 52, g: 52, b: 53, a: 255 };
+const FIELD_HI: Color = Color { r: 70, g: 70, b: 71, a: 255 };
+const SURFACE: Color = Color { r: 44, g: 44, b: 45, a: 255 };
+const SEL: Color = Color { r: 92, g: 76, b: 54, a: 255 };
 const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
-const BORDER: Color = Color { r: 62, g: 61, b: 73, a: 255 };
+const BORDER: Color = Color { r: 72, g: 72, b: 73, a: 255 };
 const FIND_HIT: Color = Color { r: 255, g: 213, b: 0, a: 110 };
 const FIND_CUR: Color = Color { r: 255, g: 140, b: 0, a: 150 };
 
@@ -307,6 +323,9 @@ pub struct App {
     /// The OS keyboard (Gboard etc.) is used, so the built-in drawn keyboard stays hidden.
     native_ime: bool,
     anim_t0: std::time::Instant,
+    /// when the menu / tab switcher started fading in (set by the first frame that draws them)
+    menu_anim: std::cell::Cell<Option<std::time::Instant>>,
+    tabs_anim: std::cell::Cell<Option<std::time::Instant>>,
     focus_epoch: u64,
     focus_sig: (u8, Option<usize>, u64),
     last_size_requested: (u32, u32),
@@ -324,13 +343,34 @@ impl App {
         let (resp_tx, resp_rx) = channel();
         spawn_worker(req_rx, resp_tx);
         let fonts = FontSystem::load_system().expect("no fonts available");
-        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), visible: true, seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, preview: None, pinch_target: None, zoom_anchor: None, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, field: None, field_text: String::new(), native_ime: false, anim_t0: std::time::Instant::now(), focus_epoch: 0, focus_sig: (0, None, 0), last_size_requested: (0, 0) };
+        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), visible: true, seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, preview: None, pinch_target: None, zoom_anchor: None, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, field: None, field_text: String::new(), native_ime: false, anim_t0: std::time::Instant::now(), menu_anim: Default::default(), tabs_anim: Default::default(), focus_epoch: 0, focus_sig: (0, None, 0), last_size_requested: (0, 0) };
         app.load_active();
         app
     }
 
     pub fn busy(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.overlay_fading()
+    }
+
+    /// A menu or the tab switcher is still fading in, so frames must keep coming.
+    fn overlay_fading(&self) -> bool {
+        let fading = |open: bool, t: &std::cell::Cell<Option<std::time::Instant>>| open && t.get().is_some_and(|t| t.elapsed().as_secs_f32() < OVERLAY_FADE);
+        fading(self.menu_open, &self.menu_anim) || fading(self.tabs_open, &self.tabs_anim)
+    }
+
+    /// 0..1 progress of an overlay's fade-in (eased out); starts the clock on the first drawn frame.
+    fn overlay_progress(&self, open: bool, t: &std::cell::Cell<Option<std::time::Instant>>) -> f32 {
+        if !open {
+            t.set(None);
+            return 1.0;
+        }
+        let t0 = t.get().unwrap_or_else(|| {
+            let now = std::time::Instant::now();
+            t.set(Some(now));
+            now
+        });
+        let x = (t0.elapsed().as_secs_f32() / OVERLAY_FADE).min(1.0);
+        1.0 - (1.0 - x).powi(3)
     }
 
     // ---- geometry (all in device pixels) ----
@@ -677,7 +717,7 @@ impl App {
                     add(u, n, &mut tiles);
                 }
                 let shortcuts = if tiles.is_empty() { "<p class=hint>Sites you visit and bookmark show up here.</p>".to_string() } else { format!("<div class=grid>{}</div>", tiles) };
-                Some(format!("<!doctype html><html><head><title>New tab</title><style>body{{font-family:sans-serif;margin:0;background:#1c1b22;color:#fbfbfe}}main{{max-width:520px;margin:0 auto;padding:48px 16px 24px;text-align:center}}.logo{{font-size:54px;font-weight:bold;color:#87a5ff;margin:36px 0 4px}}.tag{{color:#a6a6b6;margin:0 0 36px}}.grid{{display:flex;flex-wrap:wrap;justify-content:center}}.tile{{display:block;width:25%;box-sizing:border-box;padding:8px 2px;text-decoration:none;color:#fbfbfe}}.ic{{width:56px;height:56px;line-height:56px;margin:0 auto 8px;border-radius:28px;background:#2b2a33;font-size:24px;font-weight:bold;color:#87a5ff}}.nm{{font-size:12px;color:#a6a6b6}}.hint{{color:#a6a6b6}}h2{{font-size:14px;color:#a6a6b6;text-align:left;margin:0 0 10px}}</style></head><body><main><div class=logo>Mimi</div><p class=tag>Search or enter an address above</p><h2>Shortcuts</h2>{}</main></body></html>", shortcuts))
+                Some(format!("<!doctype html><html><head><title>New tab</title><style>body{{font-family:sans-serif;margin:0;background:#181819;color:#f0f0ec}}main{{max-width:520px;margin:0 auto;padding:48px 16px 24px;text-align:center}}.logo{{font-size:54px;font-weight:bold;color:#dda86a;margin:36px 0 4px}}.tag{{color:#9e9d98;margin:0 0 36px}}.grid{{display:flex;flex-wrap:wrap;justify-content:center}}.tile{{display:block;width:25%;box-sizing:border-box;padding:8px 2px;text-decoration:none;color:#f0f0ec}}.ic{{width:56px;height:56px;line-height:56px;margin:0 auto 8px;border-radius:28px;background:#343435;font-size:24px;font-weight:bold;color:#dda86a}}.nm{{font-size:12px;color:#9e9d98}}.hint{{color:#9e9d98}}h2{{font-size:14px;color:#9e9d98;text-align:left;margin:0 0 10px}}</style></head><body><main><div class=logo>Mimi</div><p class=tag>Search or enter an address above</p><h2>Shortcuts</h2>{}</main></body></html>", shortcuts))
             }
             "about:bookmarks" => {
                 let mut body = String::new();
@@ -686,14 +726,14 @@ impl App {
                 }
                 for bm in &b.bookmarks {
                     let tags = bm.tags.iter().map(|t| format!("<span class='pill planned'>{}</span> ", esc(t))).collect::<String>();
-                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#667'>{u}</small> {tags}</div>", u = esc(&bm.url), t = esc(if bm.title.is_empty() { &bm.url } else { &bm.title }), tags = tags));
+                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#8a8984'>{u}</small> {tags}</div>", u = esc(&bm.url), t = esc(if bm.title.is_empty() { &bm.url } else { &bm.title }), tags = tags));
                 }
                 Some(wrap("Bookmarks", &format!("{} saved", b.bookmarks.len()), &body))
             }
             "about:history" => {
                 let mut body = String::new();
                 for e in b.search_history("", 200) {
-                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#667'>{u} &middot; {v} visit(s)</small></div>", u = esc(&e.url), t = esc(if e.title.is_empty() { &e.url } else { &e.title }), v = e.visits));
+                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#8a8984'>{u} &middot; {v} visit(s)</small></div>", u = esc(&e.url), t = esc(if e.title.is_empty() { &e.url } else { &e.title }), v = e.visits));
                 }
                 if body.is_empty() {
                     body.push_str("<div class=box>Nothing here yet.</div>");
@@ -711,7 +751,7 @@ impl App {
                 }
                 for (i, c) in b.closed.iter().enumerate().rev() {
                     let u = c.history.get(c.index).cloned().unwrap_or_default();
-                    body.push_str(&format!("<div class=box><a href=\"mimi:reopen/{i}\">{t}</a><br><small style='color:#667'>{u}</small></div>", i = i, t = esc(if c.title.is_empty() { &u } else { &c.title }), u = esc(&u)));
+                    body.push_str(&format!("<div class=box><a href=\"mimi:reopen/{i}\">{t}</a><br><small style='color:#8a8984'>{u}</small></div>", i = i, t = esc(if c.title.is_empty() { &u } else { &c.title }), u = esc(&u)));
                 }
                 body.push_str(&format!("<h2>Export (Markdown)</h2><pre>{}</pre>", esc(&b.export_tabs_markdown())));
                 Some(wrap("Session", "Open tabs, recently closed tabs and an export of this session.", &body))
@@ -1729,7 +1769,7 @@ impl App {
         for (i, r) in strip.iter().enumerate() {
             let t = &self.browser.tabs[i];
             let active = i == self.browser.active;
-            c.fill_rrect(Rect { x: r.x, y: r.y, w: r.w, h: r.h + 8.0 * s }, 8.0 * s, if active { TOOLBAR } else { Color { r: 32, g: 31, b: 38, a: 255 } }, None, 1.0);
+            c.fill_rrect(Rect { x: r.x, y: r.y, w: r.w, h: r.h + 8.0 * s }, 8.0 * s, if active { TOOLBAR } else { Color { r: 31, g: 31, b: 32, a: 255 } }, None, 1.0);
             let mut title = t.display_title();
             if t.loading {
                 title = format!("… {}", title);
@@ -1828,6 +1868,8 @@ impl App {
         }
 
         // menu
+        let menu_p = self.overlay_progress(self.menu_open, &self.menu_anim);
+        let menu_base = (menu_p < 1.0).then(|| c.clone());
         if self.menu_open {
             let m = self.menu_rect();
             c.fill_rrect(Rect { x: m.x - 1.0, y: m.y - 1.0, w: m.w + 2.0, h: m.h + 2.0 }, 12.0 * s, BORDER, None, 1.0);
@@ -1870,6 +1912,10 @@ impl App {
         if mobile && self.inset_bottom > 0.0 && !self.kb_visible() {
             c.fill_rect(Rect { x: 0.0, y: self.h as f32 - self.inset_bottom, w: self.w as f32, h: self.inset_bottom }, TOOLBAR, None, 1.0);
         }
+        if let Some(base) = &menu_base {
+            let m = self.menu_rect();
+            mix_region(&mut c, base, Rect { x: m.x - 2.0, y: m.y - 2.0, w: m.w + 4.0, h: m.h + 4.0 }, menu_p);
+        }
         if self.kb_visible() {
             c.fill_rect(Rect { x: 0.0, y: self.kb_top(), w: self.w as f32, h: self.kb_h() }, SURFACE, None, 1.0);
             c.fill_rect(Rect { x: 0.0, y: self.kb_top(), w: self.w as f32, h: 1.0 }, BORDER, None, 1.0);
@@ -1911,6 +1957,8 @@ impl App {
         }
 
         // tab switcher (phone layout)
+        let tabs_p = self.overlay_progress(self.tabs_open, &self.tabs_anim);
+        let tabs_base = (tabs_p < 1.0).then(|| c.clone());
         if self.tabs_open {
             let top = self.content_top();
             c.fill_rect(Rect { x: 0.0, y: top, w: self.w as f32, h: self.h as f32 - top }, BG, None, 1.0);
@@ -1938,6 +1986,10 @@ impl App {
                 self.label(&mut c, &url, r.x + 18.0 * s, r.y + 48.0 * s, 12.0 * s, MUTED, false, Some(r.w - 80.0 * s));
                 self.icon(&mut c, self.card_close_rect(i), "close", MUTED);
             }
+        }
+        if let Some(base) = &tabs_base {
+            let top = self.content_top();
+            mix_region(&mut c, base, Rect { x: 0.0, y: top, w: self.w as f32, h: self.h as f32 - top }, tabs_p);
         }
         c
     }
@@ -1971,6 +2023,41 @@ mod tests {
         assert_eq!(app.browser.tab().title, "Page B");
         assert!(app.browser.back());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_and_tab_switcher_fade_in_then_settle() {
+        let (mut app, dir) = temp_app("fade");
+        app.wait_idle(20000);
+        app.handle(Input::Click { x: app.w as f32 - 20.0, y: 20.0, mods: Mods::default(), middle: false }); // menu button (desktop)
+        if !app.menu_open {
+            app.menu_open = true;
+        }
+        assert!(!app.busy(), "nothing is fading before the first frame is drawn");
+        let first = app.render();
+        assert!(app.busy(), "the first frame starts the fade");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let settled = app.render();
+        assert!(!app.busy(), "the fade ends and frames stop being forced");
+        let m = app.menu_rect();
+        let at = |c: &Canvas| {
+            let i = (((m.y + m.h / 2.0) as u32 * c.w + (m.x + 10.0) as u32) * 4) as usize;
+            c.data[i]
+        };
+        // mid-fade the menu surface is closer to the page behind it than once settled
+        assert_ne!(at(&first), at(&settled));
+        app.menu_open = false;
+        app.render();
+        assert!(app.menu_anim.get().is_none(), "closing resets the fade for the next open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mix_region_blends_only_inside_the_rect() {
+        let mut a = Canvas::new(4, 1, Color { r: 200, g: 200, b: 200, a: 255 });
+        let b = Canvas::new(4, 1, Color { r: 0, g: 0, b: 0, a: 255 });
+        mix_region(&mut a, &b, Rect { x: 1.0, y: 0.0, w: 2.0, h: 1.0 }, 0.5);
+        assert_eq!((a.data[0], a.data[4], a.data[8], a.data[12]), (200, 100, 100, 200));
     }
 
     #[test]

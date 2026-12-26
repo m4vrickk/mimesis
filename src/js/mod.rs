@@ -4,6 +4,7 @@
 //! document; `prelude.js` builds the DOM API (Element, Node, events, timers,
 //! console, location, ...) on top of it.
 
+mod canvas;
 mod wasm;
 
 use std::cell::RefCell;
@@ -549,6 +550,8 @@ pub struct ScriptResult {
     pub next_timer: Option<Instant>,
     /// DOM revision: the same revision means an identical tree.
     pub rev: u64,
+    /// Bitmaps drawn on `<canvas>` elements, by node.
+    pub canvases: std::collections::HashMap<usize, std::sync::Arc<crate::layout::Image>>,
 }
 
 /// What a page script did in response to an input event.
@@ -563,6 +566,7 @@ pub struct EventReply {
     pub changed: bool,
     pub next_timer: Option<Instant>,
     pub rev: u64,
+    pub canvases: std::collections::HashMap<usize, std::sync::Arc<crate::layout::Image>>,
 }
 
 pub enum JsCmd {
@@ -648,9 +652,12 @@ fn boot(dom: &mut Option<Dom>, base: &Url, vp: (f32, f32), log0: Vec<String>, so
     let mut ctx = Context::default();
     let _ = ctx.register_global_callable(js_string!("__native"), 1, NativeFunction::from_fn_ptr(native));
     let _ = ctx.register_global_callable(js_string!("__wasm"), 1, NativeFunction::from_fn_ptr(wasm::native));
+    let _ = ctx.register_global_callable(js_string!("__canvas"), 1, NativeFunction::from_fn_ptr(canvas::native));
+    canvas::reset();
     eval(&mut ctx, "prelude", include_str!("prelude.js"));
     eval(&mut ctx, "prelude2", include_str!("prelude2.js"));
     eval(&mut ctx, "prelude_wasm", include_str!("prelude_wasm.js"));
+    eval(&mut ctx, "prelude_canvas", include_str!("prelude_canvas.js"));
     for (name, code) in sources {
         eval(&mut ctx, name, code);
         let _ = ctx.run_jobs();
@@ -702,9 +709,9 @@ pub fn run_scripts(dom: Dom, base: &Url, vp: (f32, f32)) -> ScriptResult {
             let next_timer = next_timer(&mut ctx);
             drop(ctx);
             let host = HOST.with(|h| h.borrow_mut().take()).unwrap();
-            ScriptResult { dom: host.dom, log: host.log, next_timer, rev: host.rev }
+            ScriptResult { dom: host.dom, log: host.log, next_timer, rev: host.rev, canvases: canvas::images() }
         }
-        None => ScriptResult { dom: slot.unwrap_or_else(Dom::new), log: vec![], next_timer: None, rev: 0 },
+        None => ScriptResult { dom: slot.unwrap_or_else(Dom::new), log: vec![], next_timer: None, rev: 0, canvases: Default::default() },
     }
 }
 
@@ -714,7 +721,7 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32), anim: SharedAnim) -> 
     let mut log = vec![];
     let sources = gather_sources(&dom, base, &mut log);
     if sources.is_empty() {
-        return (ScriptResult { dom, log, next_timer: None, rev: 0 }, None);
+        return (ScriptResult { dom, log, next_timer: None, rev: 0, canvases: Default::default() }, None);
     }
     let fallback = dom.clone();
     let (init_tx, init_rx) = channel::<ScriptResult>();
@@ -724,7 +731,7 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32), anim: SharedAnim) -> 
         let mut slot = Some(dom);
         let Some(mut ctx) = boot(&mut slot, &base, vp, log, &sources, anim.clone()) else { return };
         let (dom, log) = snapshot();
-        if init_tx.send(ScriptResult { dom, log, next_timer: next_timer(&mut ctx), rev: with_host(|h| h.rev) }).is_err() {
+        if init_tx.send(ScriptResult { dom, log, next_timer: next_timer(&mut ctx), rev: with_host(|h| h.rev), canvases: canvas::images() }).is_err() {
             return;
         }
         // Page time continues from where the load fast-forward stopped, at real speed.
@@ -750,15 +757,15 @@ pub fn start_session(dom: Dom, base: &Url, vp: (f32, f32), anim: SharedAnim) -> 
             storage::flush();
             let changed = with_host(|h| std::mem::take(&mut h.dirty));
             let next_timer = next_timer(&mut ctx);
-            let _ = reply.send(EventReply { dom, log, prevented, nav, changed, next_timer, rev: with_host(|h| h.rev) });
+            let _ = reply.send(EventReply { dom, log, prevented, nav, changed, next_timer, rev: with_host(|h| h.rev), canvases: canvas::images() });
         }
     });
     if spawned.is_err() {
-        return (ScriptResult { dom: fallback, log: vec!["js thread failed".into()], next_timer: None, rev: 0 }, None);
+        return (ScriptResult { dom: fallback, log: vec!["js thread failed".into()], next_timer: None, rev: 0, canvases: Default::default() }, None);
     }
     match init_rx.recv() {
         Ok(r) => (r, Some(JsHandle(tx))),
-        Err(_) => (ScriptResult { dom: fallback, log: vec!["js session crashed during load".into()], next_timer: None, rev: 0 }, None),
+        Err(_) => (ScriptResult { dom: fallback, log: vec!["js session crashed during load".into()], next_timer: None, rev: 0, canvases: Default::default() }, None),
     }
 }
 
@@ -972,5 +979,55 @@ q('o').textContent=JSON.stringify([[b.x,b.y,b.width,b.height],[q('box').offsetWi
         let m = wasm(r#"(module (func (export "two") (result i32) (i32.const 2)))"#);
         let r = run(&format!("var out=[];WebAssembly.instantiate({m}).then(r=>{{out.push(r.instance.exports.two(),r.module instanceof WebAssembly.Module);return WebAssembly.instantiate(r.module)}}).then(i=>{{out.push(i instanceof WebAssembly.Instance);return WebAssembly.compile(new Uint8Array([9]))}}).catch(e=>out.push(e.name)).then(()=>document.getElementById('o').textContent=JSON.stringify(out));"));
         assert_eq!(r, r#"[2,true,true,"CompileError"]"#);
+    }
+
+    const CV: &str = "const c=document.createElement('canvas');c.width=100;c.height=60;const x=c.getContext('2d');const px=(a,b)=>Array.from(x.getImageData(a,b,1,1).data);";
+
+    #[test]
+    fn canvas_fills_strokes_and_clears_pixels() {
+        let r = probe(&format!("{CV}x.fillStyle='#ff0000';x.fillRect(10,10,20,20);const inside=px(15,15),outside=px(40,40);x.clearRect(12,12,5,5);const cleared=px(14,14);x.strokeStyle='rgb(0,0,255)';x.lineWidth=4;x.beginPath();x.moveTo(50,30);x.lineTo(90,30);x.stroke();return [inside,outside,cleared,px(70,30),px(70,20),x.fillStyle,c.width,c.height]"));
+        assert_eq!(r, r##"[[255,0,0,255],[0,0,0,0],[0,0,0,0],[0,0,255,255],[0,0,0,0],"#ff0000",100,60]"##);
+    }
+
+    #[test]
+    fn canvas_arcs_curves_and_fill_rules() {
+        let r = probe(&format!("{CV}x.fillStyle='#00ff00';x.beginPath();x.arc(30,30,20,0,Math.PI*2);x.fill();const a=px(30,30),corner=px(12,12);x.fillStyle='#000';x.beginPath();x.rect(60,10,30,30);x.rect(65,15,20,20);x.fill('evenodd');const hole=px(75,25),ring=px(62,25);x.beginPath();x.moveTo(5,55);x.quadraticCurveTo(50,40,95,55);x.lineTo(95,58);x.lineTo(5,58);x.closePath();x.fill();return [a,corner,hole,ring,x.isPointInPath(50,56),x.isPointInPath(5,5)]"));
+        assert_eq!(r, "[[0,255,0,255],[0,0,0,0],[0,0,0,0],[0,0,0,255],true,false]");
+    }
+
+    #[test]
+    fn canvas_gradients_and_patterns() {
+        let r = probe(&format!("{CV}const g=x.createLinearGradient(0,0,100,0);g.addColorStop(0,'#000');g.addColorStop(1,'#fff');x.fillStyle=g;x.fillRect(0,0,100,30);const l=px(1,5)[0],m=px(50,5)[0],h=px(98,5)[0];const rg=x.createRadialGradient(50,45,0,50,45,10);rg.addColorStop(0,'#f00');rg.addColorStop(1,'#00f');x.fillStyle=rg;x.fillRect(30,31,40,29);const centre=px(50,45);let bad='';try{{g.addColorStop(2,'#fff')}}catch(e){{bad=e.name}}const tile=document.createElement('canvas');tile.width=2;tile.height=2;const t=tile.getContext('2d');t.fillStyle='#f00';t.fillRect(0,0,1,1);t.fillStyle='#00f';t.fillRect(1,1,1,1);x.clearRect(0,0,100,60);x.fillStyle=x.createPattern(tile,'repeat');x.fillRect(0,0,10,10);return [l<10,m>115&&m<140,h>245,centre[0]>220&&centre[2]<40,bad,px(0,0),px(2,2),px(1,0)]"));
+        assert_eq!(r, r#"[true,true,true,true,"IndexSizeError",[255,0,0,255],[255,0,0,255],[0,0,0,0]]"#);
+    }
+
+    #[test]
+    fn canvas_transforms_clip_and_state_stack() {
+        let r = probe(&format!("{CV}x.save();x.translate(40,10);x.scale(2,2);x.fillStyle='#f00';x.fillRect(0,0,10,10);x.restore();const moved=[px(45,15)[3],px(41,11)[3],px(65,35)[3],px(5,5)[3]];x.save();x.beginPath();x.rect(0,40,20,20);x.clip();x.fillStyle='#00f';x.fillRect(0,30,100,30);const clipped=[px(10,45)[3],px(30,45)[3]];x.restore();x.fillStyle='#0f0';x.fillRect(80,0,10,10);const t=x.getTransform();x.fillStyle='not a colour';x.lineWidth=-3;x.globalAlpha=0.5;x.fillRect(80,20,10,10);return [moved,clipped,px(85,5),t.a,t.e,x.fillStyle,x.lineWidth,x.globalAlpha,px(85,25)[3]]"));
+        assert_eq!(r, r##"[[255,255,0,0],[255,0],[0,255,0,255],1,0,"#00ff00",1,0.5,128]"##);
+    }
+
+    #[test]
+    fn canvas_blend_modes_alpha_and_image_data() {
+        let r = probe(&format!("{CV}x.fillStyle='#fff';x.fillRect(0,0,50,50);x.globalCompositeOperation='destination-out';x.fillStyle='#000';x.fillRect(10,10,10,10);const out=px(15,15)[3],kept=px(30,30)[3];x.globalCompositeOperation='source-over';const id=x.createImageData(2,2);id.data.set([10,20,30,255, 40,50,60,255, 70,80,90,128, 0,0,0,0]);x.putImageData(id,60,40);const back=x.getImageData(60,40,2,2).data;const o=document.createElement('canvas');o.width=20;o.height=20;o.getContext('2d').drawImage(c,0,0,50,50,0,0,20,20);return [out,kept,Array.from(back),Array.from(o.getContext('2d').getImageData(15,15,1,1).data),id.width]"));
+        assert_eq!(r, "[0,255,[10,20,30,255,40,50,60,255,70,80,90,128,0,0,0,0],[255,255,255,255],2]");
+    }
+
+    #[test]
+    fn canvas_text_measures_and_draws() {
+        let r = probe(&format!("{CV}x.font='bold 30px sans-serif';const w1=x.measureText('Hi').width,w2=x.measureText('Hi there').width;x.fillStyle='#000';x.fillText('Hi',5,40);const d=x.getImageData(0,0,100,60).data;let ink=0,minx=100,maxy=0;for(let i=0;i<d.length;i+=4)if(d[i+3]>128){{ink++;minx=Math.min(minx,(i/4)%100);maxy=Math.max(maxy,Math.floor(i/400))}}const before=x.font;x.font='nonsense';return [w2>w1&&w1>10,ink>100,minx>=3&&minx<15,maxy<=41,before===x.font,x.font]"));
+        assert_eq!(r, r#"[true,true,true,true,true,"bold 30px sans-serif"]"#);
+    }
+
+    #[test]
+    fn canvas_exports_png_and_resizes() {
+        let r = probe(&format!("{CV}x.fillStyle='#123456';x.fillRect(0,0,100,60);const u=c.toDataURL(),j=c.toDataURL('image/jpeg',0.8),w=c.toDataURL('image/webp');c.width=40;const reset=Array.from(x.getImageData(0,0,1,1).data);return [u.slice(0,30),u.length>100,j.slice(0,25),w.slice(0,15),reset,c.width,document.createElement('canvas').getContext('webgl')]"));
+        assert_eq!(r, r#"["data:image/png;base64,iVBORw0K",true,"data:image/jpeg;base64,/9","data:image/png;",[0,0,0,0],40,null]"#);
+    }
+
+    #[test]
+    fn path2d_replays_into_the_context() {
+        let r = probe(&format!("{CV}const p=new Path2D('M10 10 H50 V50 H10 Z');x.fillStyle='#f00';x.fill(p);const q=new Path2D();q.rect(60,10,20,20);x.strokeStyle='#00f';x.lineWidth=2;x.stroke(q);return [px(30,30),px(60,20)[2],px(70,20)[3],x.isPointInPath(p,30,30),x.isPointInPath(p,70,70)]"));
+        assert_eq!(r, "[[255,0,0,255],255,0,true,false]");
     }
 }

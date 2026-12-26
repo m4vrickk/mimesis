@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Mimi" parent="Theme.AppCompat.NoActionBar">
-        <item name="android:windowBackground">#15141A</item>
+        <item name="android:windowBackground">@color/mimesis_graphite</item>
+        <item name="colorPrimary">@color/mimesis_graphite</item>
+        <item name="colorPrimaryDark">@color/mimesis_graphite</item>
+        <item name="colorAccent">@color/mimesis_accent</item>
+        <item name="colorControlActivated">@color/mimesis_accent</item>
+        <item name="colorControlHighlight">#33DDA86A</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>

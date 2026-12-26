@@ -230,7 +230,6 @@
     } click() { this.dispatchEvent(new Event('click', { bubbles: true })); }
     append(...xs) { xs.forEach((x) => this.appendChild(typeof x === 'string' ? document.createTextNode(x) : x)); }
     prepend(...xs) { const f = this.firstChild; xs.forEach((x) => this.insertBefore(typeof x === 'string' ? document.createTextNode(x) : x, f)); }
-    getContext() { return null; }
   }
 
   const document = new EventTarget();
