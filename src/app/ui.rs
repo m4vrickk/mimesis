@@ -127,7 +127,9 @@ struct Response {
 }
 
 fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
-    thread::spawn(move || {
+    // layout and paint recurse once per level of nesting: more than the 2 MB default holds
+    let worker = thread::Builder::new().name("mimesis-load".into()).stack_size(32 << 20);
+    let spawned = worker.spawn(move || {
         let fonts = match FontSystem::load_system() {
             Ok(f) => f,
             Err(_) => return,
@@ -180,6 +182,17 @@ fn spawn_worker(rx: Receiver<Request>, tx: Sender<Response>) {
             }
         }
     });
+    spawned.expect("page loading thread");
+}
+
+/// Would opening this address, as `go` reads it, show a file from disk?
+fn opens_local_file(href: &str) -> bool {
+    let target = match omnibox::resolve(href) {
+        Resolved::Url(u) | Resolved::Search { url: u, .. } => u,
+        Resolved::Calc(_) | Resolved::Convert(_) => return false,
+    };
+    let target = target.strip_prefix("view-source:").unwrap_or(&target);
+    url::Url::parse(target).is_ok_and(|u| u.scheme() == "file")
 }
 
 struct PageView {
@@ -842,6 +855,29 @@ impl App {
         self.save();
     }
 
+    /// A link or script in the current page asks to open `href`. Unlike `go`, the address
+    /// comes from page content: web pages reach neither local files nor the app's commands.
+    fn open_from_page(&mut self, href: &str, new_tab: bool) {
+        if href == "mimi:back" {
+            if self.browser.back() {
+                self.after_tab_change_reload();
+            }
+            return;
+        }
+        let id = self.browser.tab().id;
+        let base = self.pages.get(&id).map(|p| p.rendered.borrow().base.clone()).unwrap_or_default();
+        let trusted = base.starts_with("file:") || base.starts_with("about:");
+        if !trusted && (href.starts_with("mimi:") || opens_local_file(href)) {
+            return;
+        }
+        if new_tab && !href.starts_with("mimi:") {
+            self.browser.open_or_switch(href);
+            self.after_tab_change();
+        } else {
+            self.go(href);
+        }
+    }
+
     fn after_tab_change(&mut self) {
         self.tabs_open = false;
         self.find = None;
@@ -896,11 +932,12 @@ impl App {
                     }
                     self.clamp_scroll();
                 }
-                if let Some(nav) = r.after.nav {
-                    self.go(&nav);
-                } else if !r.after.prevented {
-                    if let Some(href) = r.after.follow {
-                        self.go(&href);
+                // a page left in a background tab must not steer the one on screen
+                if r.tab_id == self.browser.tab().id {
+                    if let Some(nav) = r.after.nav {
+                        self.open_from_page(&nav, false);
+                    } else if let (false, Some(href)) = (r.after.prevented, r.after.follow) {
+                        self.open_from_page(&href, false);
                     }
                 }
                 continue;
@@ -1229,7 +1266,7 @@ impl App {
             let follow = hit.clone().filter(|h| !h.starts_with("mimi:") && !(h.contains('#') && h.split('#').next() == self.browser.tab().url().split('#').next()));
             let internal = hit.clone().filter(|h| h.starts_with("mimi:"));
             if let Some(h) = internal {
-                self.go(&h);
+                self.open_from_page(&h, false);
                 return true;
             }
             if self.send_event(EventKind::Click { node: t.node, x: px, y: py }, follow) {
@@ -1242,14 +1279,7 @@ impl App {
             if href.contains('#') && strip(&href) == strip(&cur) {
                 return true; // in-page anchor: scrolling to fragments is not implemented yet
             }
-            if href.starts_with("mimi:") {
-                self.go(&href);
-            } else if mods.ctrl || middle {
-                self.browser.open_or_switch(&href);
-                self.after_tab_change();
-            } else {
-                self.go(&href);
-            }
+            self.open_from_page(&href, mods.ctrl || middle);
         }
         true
     }
@@ -2211,6 +2241,39 @@ document.getElementById('q').addEventListener('input',function(e){document.getEl
         app.handle(Input::Key { key: Key::Backspace, mods: Mods::default() });
         app.wait_idle(8000);
         assert!(words(&app).contains("typed:h") && !words(&app).contains("typed:hi"), "{}", words(&app));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn web_content_cannot_open_local_files_or_app_commands() {
+        for href in ["file:///etc/passwd", "FILE:///etc/passwd", "view-source:file:///etc/passwd", "c:/Windows/win.ini", "/etc/passwd"] {
+            assert!(opens_local_file(href), "{href}");
+        }
+        assert!(!opens_local_file("https://site.test/file:///x"));
+
+        let (mut app, dir) = temp_app("local");
+        app.handle(Input::Resize { w: 900, h: 700, scale: 1.0 });
+        app.go("data:text/html,<p>untrusted</p>");
+        app.wait_idle(8000);
+        let before = app.browser.tab().url().to_string();
+        app.open_from_page("file:///etc/passwd", false);
+        app.open_from_page("file:///etc/passwd", true);
+        app.open_from_page("mimi:reopen/0", false);
+        assert_eq!(app.browser.tab().url(), before);
+        assert_eq!(app.browser.tabs.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn script_history_back_returns_to_the_previous_page() {
+        let (mut app, dir) = temp_app("back");
+        app.handle(Input::Resize { w: 900, h: 700, scale: 1.0 });
+        app.go("about:version");
+        app.wait_idle(8000);
+        app.go("about:compat");
+        app.wait_idle(8000);
+        app.open_from_page("mimi:back", false);
+        assert_eq!(app.browser.tab().url(), "about:version");
         let _ = std::fs::remove_dir_all(dir);
     }
 

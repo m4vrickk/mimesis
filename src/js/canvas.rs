@@ -528,13 +528,19 @@ fn scale_stops(stops: &[(f32, Color)], a: f32) -> Vec<GradientStop> {
 // image sources
 // ---------------------------------------------------------------------------
 
-fn image_pixmap(r: &mut Registry, src: &str) -> Option<Arc<Pixmap>> {
+/// The address of the running document, which decides what its images may load.
+fn page_url() -> url::Url {
+    let location = super::with_host(|h| h.location.clone());
+    url::Url::parse(&location).unwrap_or_else(|_| url::Url::parse("about:blank").expect("valid URL"))
+}
+
+fn image_pixmap(r: &mut Registry, page: &url::Url, src: &str) -> Option<Arc<Pixmap>> {
     if let Some(c) = r.loaded.get(src) {
         return c.clone();
     }
     let pm = (|| {
         let url = url::Url::parse(src).ok()?;
-        let bytes = crate::net::fetch(&url).ok()?.bytes;
+        let bytes = crate::net::fetch_for(page, &url).ok()?.bytes;
         let img = crate::page::decode_image(&bytes)?;
         let mut pm = Pixmap::new(img.w, img.h)?;
         for (dst, s) in pm.pixels_mut().iter_mut().zip(img.rgba.chunks_exact(4)) {
@@ -547,10 +553,10 @@ fn image_pixmap(r: &mut Registry, src: &str) -> Option<Arc<Pixmap>> {
 }
 
 /// `kind` is "canvas" (ref = node id) or "image" (ref = absolute URL).
-fn source_pixmap(r: &mut Registry, kind: &str, rf: &str) -> Option<Arc<Pixmap>> {
+fn source_pixmap(r: &mut Registry, page: &url::Url, kind: &str, rf: &str) -> Option<Arc<Pixmap>> {
     match kind {
         "canvas" => r.canvases.get(&rf.parse::<usize>().ok()?).map(|c| Arc::new(c.pm.clone())),
-        _ => image_pixmap(r, rf),
+        _ => image_pixmap(r, page, rf),
     }
 }
 
@@ -655,7 +661,7 @@ pub fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
             let (kind, rf, rep) = (sarg(0, ctx)?, sarg(1, ctx)?, sarg(2, ctx)?);
             return Ok(REG.with(|r| {
                 let mut r = r.borrow_mut();
-                match source_pixmap(&mut r, &kind, &rf) {
+                match source_pixmap(&mut r, &page_url(), &kind, &rf) {
                     Some(pm) => {
                         r.grads.push(Style::Pattern(pm, rep != "no-repeat"));
                         JsValue::from(r.grads.len() as i32 - 1)
@@ -702,7 +708,7 @@ pub fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         let r = &mut *guard;
         let (kind, rf) = (strs.first().cloned().unwrap_or_default(), strs.get(1).cloned().unwrap_or_default());
         // drawImage resolves its source before the canvas is borrowed
-        let src = if op == "drawImage" { source_pixmap(r, &kind, &rf) } else { None };
+        let src = if op == "drawImage" { source_pixmap(r, &page_url(), &kind, &rf) } else { None };
         let Some(c) = r.canvases.get_mut(&id) else { return Out::Undef };
         let mut draws = true;
         let rule = |t: &str| if t == "evenodd" { FillRule::EvenOdd } else { FillRule::Winding };

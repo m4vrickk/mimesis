@@ -206,7 +206,10 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
 /// Rasterise an SVG at its intrinsic size (icons, logos). Text inside SVGs is not supported.
 fn decode_svg(bytes: &[u8]) -> Option<Arc<Image>> {
     use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
+    // usvg reads `<image href="/path">` from disk by default; an SVG from the web must not.
+    let mut resolvers = usvg::Resolvers::default();
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers).ok()?;
     let size = tree.size();
     let (w, h) = (size.width().ceil().max(1.0) as u32, size.height().ceil().max(1.0) as u32);
     if w > 4096 || h > 4096 {
@@ -262,7 +265,7 @@ pub(crate) fn collect_sheets(dom: &Dom, base: &Url, vp: (f32, f32), log: &mut Ve
             }
             "link" if el.attr("rel").map_or(false, |r| r.to_ascii_lowercase().split_whitespace().any(|x| x == "stylesheet")) => {
                 if let Some(href) = el.attr("href") {
-                    match base.join(href).map_err(|e| e.to_string()).and_then(|u| net::fetch_text(&u).map(|t| (u, t))) {
+                    match base.join(href).map_err(|e| e.to_string()).and_then(|u| net::fetch_text_for(base, &u).map(|t| (u, t))) {
                         Ok((u, text)) => load_sheet(&text, &u, vp, 0, &mut sheets, log),
                         Err(e) => log.push(format!("stylesheet failed: {}", e)),
                     }
@@ -278,7 +281,7 @@ fn load_sheet(text: &str, base: &Url, vp: (f32, f32), depth: u32, out: &mut Vec<
     let sheet = Stylesheet::parse(text, vp);
     if depth < 3 {
         for imp in &sheet.imports {
-            match base.join(imp).map_err(|e| e.to_string()).and_then(|u| net::fetch_text(&u).map(|t| (u, t))) {
+            match base.join(imp).map_err(|e| e.to_string()).and_then(|u| net::fetch_text_for(base, &u).map(|t| (u, t))) {
                 Ok((u, t)) => load_sheet(&t, &u, vp, depth + 1, out, log),
                 Err(e) => log.push(format!("@import failed: {}", e)),
             }
@@ -657,7 +660,7 @@ pub fn render_dom(mut dom: Dom, base: &Url, opts: RenderOptions, fonts: &FontSys
             return None;
         }
         fetched += 1;
-        let img = match net::fetch(&u) {
+        let img = match net::fetch_for(base, &u) {
             Ok(r) => decode_image(&r.bytes),
             Err(e) => {
                 log.push(format!("image failed: {}", e));
@@ -909,6 +912,16 @@ s.push(getComputedStyle(a).opacity,getComputedStyle(t).opacity,getComputedStyle(
         let r = render("<body style=margin:0><div style='opacity:.5;font-size:60px;font-weight:bold;color:#000'>HHHH</div></body>", 400, 1.0);
         let darkest = (0..60).flat_map(|y| (0..300).map(move |x| (x, y))).map(|(x, y)| dark_at(&r, x, y)).max().unwrap();
         assert!((120..136).contains(&darkest), "black text at 50% over white is ~128, got {darkest}");
+    }
+
+    #[test]
+    fn svg_images_cannot_read_files() {
+        let path = std::env::temp_dir().join(format!("mimesis-svg-{}.svg", std::process::id()));
+        std::fs::write(&path, "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10'/></svg>").unwrap();
+        let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><image href='{}' width='10' height='10'/></svg>", path.display());
+        let img = decode_svg(svg.as_bytes()).expect("svg");
+        assert!(img.rgba.iter().all(|&b| b == 0), "the file was drawn");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

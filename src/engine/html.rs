@@ -15,6 +15,10 @@ pub fn is_void(tag: &str) -> bool {
     )
 }
 
+/// Style, layout and paint recurse over the tree, so a page must not choose how deep it goes.
+/// Elements nested past this become siblings (Chrome uses the same limit).
+pub(crate) const MAX_DEPTH: usize = 512;
+
 fn is_raw_text(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noscript")
 }
@@ -410,6 +414,12 @@ impl TreeBuilder {
             }
             self.current()
         };
+        let parent = if self.stack.len() >= MAX_DEPTH && self.stack.last() == Some(&parent) {
+            self.stack.pop();
+            self.current()
+        } else {
+            parent
+        };
 
         let el = self.dom.create(NodeData::Element(ElementData { tag: tag.clone(), attrs }));
         self.dom.append(parent, el);
@@ -566,6 +576,15 @@ mod tests {
         assert_eq!(e.attr("data-k"), Some("v"));
         assert_eq!(e.attr("disabled"), Some(""));
         assert_eq!(dom.text_content(a), "<A©");
+    }
+
+    #[test]
+    fn nesting_depth_is_limited() {
+        let dom = parse(&format!("{}deep", "<div>".repeat(50_000)));
+        let depth = |mut n: NodeId| std::iter::from_fn(|| dom.parent(n).inspect(|&p| n = p)).count();
+        assert_eq!(dom.find_all_by_tag("div").len(), 50_000);
+        assert!(dom.descendants(DOCUMENT).into_iter().all(|n| depth(n) <= MAX_DEPTH + 1));
+        assert!(dom.text_content(DOCUMENT).contains("deep"));
     }
 
     #[test]

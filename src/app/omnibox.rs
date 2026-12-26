@@ -200,7 +200,8 @@ impl<'a> P<'a> {
 /// Evaluate an arithmetic expression. Requires at least one operator so that a bare number is not "calculated".
 pub fn calc(input: &str) -> Option<f64> {
     let t = input.trim().trim_end_matches('=').trim();
-    if t.is_empty() || !t.bytes().any(|c| matches!(c, b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'x' | b'(')) {
+    // the parser recurses on every `(`, `-` and `^`
+    if t.is_empty() || t.len() > 256 || !t.bytes().any(|c| matches!(c, b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'x' | b'(')) {
         return None;
     }
     if !t.bytes().all(|c| c.is_ascii_digit() || b" .+-*/^%()x".contains(&c)) {
@@ -320,6 +321,7 @@ mod tests {
 
     #[test]
     fn calculator() {
+        assert_eq!(calc(&format!("{}1", "(".repeat(100_000))), None);
         assert_eq!(calc("2 + 3 * 4"), Some(14.0));
         assert_eq!(calc("(2+3)*4"), Some(20.0));
         assert_eq!(calc("2^3^2"), Some(512.0));

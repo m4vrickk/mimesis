@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Security
+- Web and `data:` pages can no longer read local files (`fetch`, XHR, images, Canvas, stylesheets, scripts, SVG references) or open them with links and scripts.
+- Web pages can no longer trigger the app's internal `mimi:` commands.
+- Deeply nested HTML, CSS, `calc()`, calculator input and script-built trees no longer overflow the stack.
+- `insertBefore` can no longer create a cycle in the DOM.
+
 ### Added
 - Zoom levels with instant preview, a menu zoom control and Ctrl+wheel.
 - Chrome-style menu, security icon and stop button.
@@ -14,6 +20,8 @@
 - Contributor docs, issue forms and security policy.
 
 ### Fixed
+- `history.back()` goes back instead of searching the web for "mimi:back".
+- A background tab's script can no longer navigate the tab on screen.
 - Zoom now applies to local and built-in pages, keeps your place and does not re-download the page.
 - Pages no longer stop painting after one screen when `html` or `body` sets `overflow`.
 - Long pages are no longer cut off at 16,384 pixels in the app.

@@ -621,6 +621,9 @@ fn parse_grid_tracks(v: &str, lc: &LenCtx, style: &mut ComputedStyle) {
 }
 
 fn eval_calc(expr: &str, lc: &LenCtx) -> Option<(f32, f32)> {
+    if crate::css::paren_depth(expr) > crate::css::MAX_NESTING {
+        return None;
+    }
     #[derive(Clone, Copy)]
     struct V(f32, f32, bool); // pct, px, is_plain_number
     fn tokenize(s: &str) -> Vec<String> {

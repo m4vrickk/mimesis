@@ -112,6 +112,23 @@ pub fn fetch(url: &Url) -> Result<Resource, String> {
     load(url, false)
 }
 
+/// Only local documents may pull in local files; a web or `data:` page never reads the disk.
+pub fn may_access(document: &Url, target: &Url) -> bool {
+    target.scheme() != "file" || document.scheme() == "file"
+}
+
+/// `fetch` on behalf of a document: its images, stylesheets and scripts.
+pub fn fetch_for(document: &Url, url: &Url) -> Result<Resource, String> {
+    if !may_access(document, url) {
+        return Err(format!("{}: local files are not available to this page", url));
+    }
+    fetch(url)
+}
+
+pub fn fetch_text_for(document: &Url, url: &Url) -> Result<String, String> {
+    fetch_for(document, url).map(|r| String::from_utf8_lossy(&r.bytes).into_owned())
+}
+
 /// Load a top-level page: sends and stores cookies. Returns the final URL and the text.
 pub fn fetch_document(url: &Url) -> Result<(Url, String), String> {
     let r = load(url, true)?;
@@ -216,6 +233,9 @@ pub struct Response {
 
 /// General request for `fetch()`/XHR: any method, non-2xx statuses are returned, not errors.
 pub fn request(method: &str, url: &Url, headers: &[(String, String)], body: &[u8], page: &Url) -> Result<Response, String> {
+    if !may_access(page, url) {
+        return Err("local files are not available to this page".into());
+    }
     let start = Instant::now();
     let mut url = url.clone();
     if url.scheme() == "http" && !is_local_host(&url) && UPGRADE.with(|u| *u.borrow()) {
@@ -345,5 +365,20 @@ mod tests {
         let other = Url::parse("https://elsewhere.example/").unwrap();
         assert!(request("GET", &echo, &[], &[], &other).unwrap().body.is_empty());
         assert_eq!(fetch_text(&echo).unwrap(), "");
+    }
+
+    #[test]
+    fn only_local_documents_reach_local_files() {
+        let path = std::env::temp_dir().join(format!("mimesis-local-{}.txt", std::process::id()));
+        std::fs::write(&path, "secret").unwrap();
+        let file = Url::from_file_path(&path).unwrap();
+        for page in ["https://site.test/", "http://127.0.0.1/", "data:text/html,x", "about:blank"] {
+            let page = Url::parse(page).unwrap();
+            assert!(fetch_for(&page, &file).is_err(), "{page}");
+            assert!(request("GET", &file, &[], &[], &page).is_err(), "{page}");
+        }
+        assert_eq!(fetch_text_for(&file, &file).unwrap(), "secret");
+        assert_eq!(request("GET", &file, &[], &[], &file).unwrap().body, b"secret");
+        let _ = std::fs::remove_file(path);
     }
 }

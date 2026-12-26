@@ -279,6 +279,26 @@ fn is_fragment(dom: &Dom, id: usize) -> bool {
     dom.tag(id) == Some("#document-fragment")
 }
 
+/// May `child` move under `parent`? Refuses cycles, and trees deeper than the renderer can walk.
+fn can_adopt(dom: &Dom, parent: usize, child: usize) -> bool {
+    let (mut depth, mut node) = (0, Some(parent));
+    while let Some(n) = node {
+        if n == child {
+            return false;
+        }
+        depth += 1;
+        node = dom.parent(n);
+    }
+    let mut below = vec![(child, depth)];
+    while let Some((n, d)) = below.pop() {
+        if d > html::MAX_DEPTH {
+            return false;
+        }
+        below.extend(dom.children(n).iter().map(|&c| (c, d + 1)));
+    }
+    true
+}
+
 fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let op = arg_str(args, 0, ctx)?;
     if matches!(op.as_str(), "setText" | "setInner" | "append" | "remove" | "insertBefore" | "setAttr" | "removeAttr") {
@@ -433,40 +453,16 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
                 let r = if a2s == "1" { dom.next_sibling(uid) } else { dom.prev_sibling(uid) };
                 s(r.map_or(-1, |n| n as i64).to_string())
             }
-            "append" if valid(dom) => {
-                let c = a2s.parse::<i64>().unwrap_or(-1);
-                if c >= 0 && (c as usize) < dom.nodes.len() && c as usize != uid {
-                    // refuse cycles
-                    let mut p = Some(uid);
-                    let mut cyc = false;
-                    while let Some(x) = p {
-                        if x == c as usize { cyc = true; break; }
-                        p = dom.parent(x);
-                    }
-                    if !cyc {
-                        if is_fragment(dom, c as usize) {
-                            // a fragment gives up its children and stays empty
-                            for ch in dom.children(c as usize).to_vec() {
-                                dom.append(uid, ch);
-                            }
-                        } else {
-                            dom.append(uid, c as usize);
-                        }
-                    }
-                }
-                JsValue::undefined()
-            }
-            "insertBefore" if valid(dom) => {
+            "append" | "insertBefore" if valid(dom) => {
                 let c = a2s.parse::<i64>().unwrap_or(-1);
                 let r = a3s.parse::<i64>().unwrap_or(-1);
-                if c >= 0 && (c as usize) < dom.nodes.len() {
-                    let before = if r >= 0 { Some(r as usize) } else { None };
-                    if is_fragment(dom, c as usize) {
-                        for ch in dom.children(c as usize).to_vec() {
-                            dom.insert_before(uid, ch, before);
-                        }
-                    } else {
-                        dom.insert_before(uid, c as usize, before);
+                if c >= 0 && (c as usize) < dom.nodes.len() && can_adopt(dom, uid, c as usize) {
+                    let c = c as usize;
+                    let before = (op == "insertBefore" && r >= 0).then_some(r as usize);
+                    // a fragment gives up its children and stays empty
+                    let moved = if is_fragment(dom, c) { dom.children(c).to_vec() } else { vec![c] };
+                    for n in moved {
+                        dom.insert_before(uid, n, before);
                     }
                 }
                 JsValue::undefined()
@@ -498,7 +494,9 @@ fn native(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
                     dom.detach(c);
                 }
                 for n in html::parse_fragment(dom, &a2s) {
-                    dom.append(uid, n);
+                    if can_adopt(dom, uid, n) {
+                        dom.append(uid, n);
+                    }
                 }
                 JsValue::undefined()
             }
@@ -620,7 +618,7 @@ fn gather_sources(dom: &Dom, base: &Url, log: &mut Vec<String>) -> Vec<(String, 
             }
         }
         if let Some(src) = el.attr("src") {
-            match base.join(src).map_err(|e| e.to_string()).and_then(|u| net::fetch_text(&u).map(|t| (u.to_string(), t))) {
+            match base.join(src).map_err(|e| e.to_string()).and_then(|u| net::fetch_text_for(base, &u).map(|t| (u.to_string(), t))) {
                 Ok((name, text)) => sources.push((name, text)),
                 Err(e) => log.push(format!("script failed: {}", e)),
             }
@@ -972,6 +970,32 @@ q('o').textContent=JSON.stringify([[b.x,b.y,b.width,b.height],[q('box').offsetWi
             (func (export "peek") (result i32) (i32.load (i32.const 0))) (func (export "g") (result i32) (global.get 0)) (func (export "c") (result i32) (global.get 1)))"#);
         let r = probe(&format!("const A=new WebAssembly.Instance(new WebAssembly.Module({a})).exports;A.bump();const before=A.counter.value;A.counter.value=40;new Uint32Array(A.mem.buffer)[0]=123456;const B=new WebAssembly.Instance(new WebAssembly.Module({b}),{{x:{{mem:A.mem,g:A.counter,c:77}}}}).exports;let imm='';try{{A.k.value=1}}catch(x){{imm=x.name}}const own=new WebAssembly.Global({{value:'i64',mutable:true}},5n);own.value=9n;return [before,A.k.value,B.peek(),B.g(),B.c(),imm,String(own.value),A.mem===A.mem]"));
         assert_eq!(r, r#"[8,3,123456,40,77,"TypeError","9",true]"#);
+    }
+
+    #[test]
+    fn web_canvases_cannot_read_local_images() {
+        let path = std::env::temp_dir().join(format!("mimesis-canvas-{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(&path).unwrap();
+        let html = format!("<body><img id=i src='{}'><p id=o></p><script>var c=document.createElement('canvas'),x=c.getContext('2d');\
+try{{x.drawImage(document.getElementById('i'),0,0)}}catch(e){{}}\
+document.getElementById('o').textContent=x.getImageData(1,1,1,1).data[0]</script>", Url::from_file_path(&path).unwrap());
+        let red = |base: &Url| {
+            let r = run_scripts(html::parse(&html), base, (800.0, 600.0));
+            r.dom.text_content(r.dom.find_by_id("o").unwrap())
+        };
+        assert_eq!(red(&Url::from_file_path(path.with_extension("html")).unwrap()), "255");
+        assert_eq!(red(&Url::parse("https://site.test/").unwrap()), "0");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn scripts_cannot_build_cycles_or_bottomless_trees() {
+        let dom = html::parse("<body><div id=a><div id=b></div></div><p id=o></p><script>\
+var a=document.getElementById('a'),b=document.getElementById('b');b.insertBefore(a,null);b.appendChild(a);\
+var p=document.body;for(var i=0;i<3000;i++){var d=document.createElement('i');p.appendChild(d);p=d}\
+document.getElementById('o').textContent=[a.parentNode===document.body,b.parentNode===a,document.getElementsByTagName('i').length<600].join()</script>");
+        let r = run_scripts(dom, &Url::parse("https://site.test/").unwrap(), (800.0, 600.0));
+        assert_eq!(r.dom.text_content(r.dom.find_by_id("o").unwrap()), "true,true,true", "{:?}", r.log);
     }
 
     #[test]

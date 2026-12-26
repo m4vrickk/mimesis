@@ -275,7 +275,7 @@ impl Stylesheet {
     pub fn parse(src: &str, viewport: (f32, f32)) -> Stylesheet {
         let src = strip_comments(src);
         let mut sheet = Stylesheet::default();
-        parse_rules(&src, viewport, &mut sheet);
+        parse_rules(&src, viewport, &mut sheet, 0);
         sheet
     }
 }
@@ -303,7 +303,10 @@ fn parse_keyframes(body: &str) -> Vec<crate::anim::Keyframe> {
     out
 }
 
-fn parse_rules(src: &str, vp: (f32, f32), sheet: &mut Stylesheet) {
+fn parse_rules(src: &str, vp: (f32, f32), sheet: &mut Stylesheet, depth: usize) {
+    if depth > MAX_NESTING {
+        return;
+    }
     let mut i = 0;
     while i < src.len() {
         while i < src.len() && src.as_bytes()[i].is_ascii_whitespace() {
@@ -338,16 +341,16 @@ fn parse_rules(src: &str, vp: (f32, f32), sheet: &mut Stylesheet) {
             match name.as_str() {
                 "media" => {
                     if media_matches(cond, vp) {
-                        parse_rules(body, vp, sheet);
+                        parse_rules(body, vp, sheet, depth + 1);
                     }
                 }
                 "supports" => {
                     if supports_matches(cond) {
-                        parse_rules(body, vp, sheet);
+                        parse_rules(body, vp, sheet, depth + 1);
                     }
                 }
-                "layer" | "document" | "scope" => parse_rules(body, vp, sheet),
-                "container" => parse_rules(body, vp, sheet), // no container queries: assume the wide form
+                "layer" | "document" | "scope" => parse_rules(body, vp, sheet, depth + 1),
+                "container" => parse_rules(body, vp, sheet, depth + 1), // no container queries: assume the wide form
                 "keyframes" | "-webkit-keyframes" => {
                     let name = cond.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
                     if !name.is_empty() {
@@ -371,6 +374,10 @@ fn parse_rules(src: &str, vp: (f32, f32), sheet: &mut Stylesheet) {
                         let inner = format!("{}{{{}}}", prelude, nb);
                         format!("@{}{{{}}}", at, inner)
                     } else {
+                        // nested selector lists multiply at every level
+                        if parents.len() * split_top_level(&np, ',').len() > 1024 {
+                            continue;
+                        }
                         let mut joined = vec![];
                         for par in &parents {
                             for ch in split_top_level(&np, ',') {
@@ -380,16 +387,36 @@ fn parse_rules(src: &str, vp: (f32, f32), sheet: &mut Stylesheet) {
                         }
                         format!("{}{{{}}}", joined.join(","), nb)
                     };
-                    parse_rules(&text, vp, sheet);
+                    parse_rules(&text, vp, sheet, depth + 1);
                 }
             }
         }
     }
 }
 
+/// Deepest nesting of rules, brackets and functions worth following; each level is a stack frame.
+pub(crate) const MAX_NESTING: usize = 32;
+
+/// How deeply `(` nest in `s`.
+pub(crate) fn paren_depth(s: &str) -> usize {
+    let (mut now, mut max) = (0usize, 0);
+    for b in s.bytes() {
+        match b {
+            b'(' => now += 1,
+            b')' => now = now.saturating_sub(1),
+            _ => {}
+        }
+        max = max.max(now);
+    }
+    max
+}
+
 /// Answer `@supports` honestly for the properties this engine implements.
 fn supports_matches(cond: &str) -> bool {
     let c = cond.trim();
+    if c.len() > 2048 {
+        return false;
+    }
     if let Some(rest) = c.strip_prefix("not") {
         if rest.starts_with(|ch: char| ch.is_whitespace() || ch == '(') {
             return !supports_matches(rest);
@@ -828,6 +855,9 @@ fn read_ident(chars: &[char], i: &mut usize) -> String {
 }
 
 fn parse_selector(s: &str) -> Option<Selector> {
+    if paren_depth(s) > MAX_NESTING {
+        return None;
+    }
     let chars: Vec<char> = s.chars().collect();
     if chars.is_empty() {
         return None;
@@ -1274,6 +1304,19 @@ mod tests {
         let s2 = Stylesheet::parse(css, (400.0, 600.0));
         assert_eq!(s2.rules.len(), 2);
         assert_eq!(s2.rules[1].declarations[0].name, "margin");
+    }
+
+    #[test]
+    fn hostile_nesting_is_ignored_not_followed() {
+        let n = 50_000;
+        for css in [
+            format!("{}{}", "a{".repeat(n), "}".repeat(n)),
+            format!("{}{}", "@media screen{".repeat(n), "}".repeat(n)),
+            format!("p{}a{}{{color:red}}", ":not(".repeat(n), ")".repeat(n)),
+            format!("@supports {}color:red{} {{p{{color:red}}}}", "(".repeat(n), ")".repeat(n)),
+        ] {
+            Stylesheet::parse(&css, (800.0, 600.0));
+        }
     }
 
     #[test]
