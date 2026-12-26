@@ -167,6 +167,8 @@ pub struct Browser {
     pub bookmarks: Vec<Bookmark>,
     pub sites: BTreeMap<String, SiteSettings>,
     pub start_page: String,
+    /// Keyword of the search provider used for typed queries.
+    pub search: String,
     next_id: u64,
     clock: u64,
 }
@@ -179,7 +181,7 @@ impl Default for Browser {
 
 impl Browser {
     pub fn new() -> Browser {
-        let mut b = Browser { tabs: vec![], active: 0, closed: vec![], history: vec![], bookmarks: vec![], sites: BTreeMap::new(), start_page: START_PAGE.into(), next_id: 1, clock: 0 };
+        let mut b = Browser { tabs: vec![], active: 0, closed: vec![], history: vec![], bookmarks: vec![], sites: BTreeMap::new(), start_page: START_PAGE.into(), search: crate::omnibox::DEFAULT_PROVIDER.into(), next_id: 1, clock: 0 };
         b.new_tab(None);
         b
     }
@@ -546,6 +548,7 @@ impl Browser {
     pub fn export_all(&self) -> String {
         let mut o = String::from("mimi-export 1\n");
         o.push_str(&format!("start\t{}\n", esc(&self.start_page)));
+        o.push_str(&format!("search\t{}\n", esc(&self.search)));
         for b in &self.bookmarks {
             o.push_str(&format!("bookmark\t{}\n", row(&[&b.url, &b.title, &b.tags.join(",")])));
         }
@@ -569,6 +572,7 @@ impl Browser {
             let f = fields(rest);
             match (kind, f.len()) {
                 ("start", 1) => self.start_page = f[0].clone(),
+                ("search", 1) => self.search = f[0].clone(),
                 ("bookmark", 3) => {
                     let tags: Vec<&str> = f[2].split(',').collect();
                     self.add_bookmark(&f[0], &f[1], &tags);

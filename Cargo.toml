@@ -7,7 +7,7 @@ rust-version = "1.91"
 [dependencies]
 boa_engine = "0.22.0"
 fontdue = "0.9.5"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "ico"] }
 rustybuzz = "0.20.1"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

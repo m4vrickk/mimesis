@@ -46,6 +46,11 @@ pub fn search_url(keyword: &str, query: &str) -> Option<String> {
 }
 
 pub fn resolve(input: &str) -> Resolved {
+    resolve_with(input, DEFAULT_PROVIDER)
+}
+
+/// Like `resolve`, searching with the provider the user picked.
+pub fn resolve_with(input: &str, default: &str) -> Resolved {
     let t = input.trim();
     if t.contains("://") || t.starts_with("about:") || t.starts_with("view-source:") || t.starts_with("data:") || t.starts_with("file:") {
         return Resolved::Url(t.to_string());
@@ -69,7 +74,7 @@ pub fn resolve(input: &str) -> Resolved {
     if let Some(v) = calc(t) {
         return Resolved::Calc(format_num(v));
     }
-    let p = PROVIDERS.iter().find(|p| p.keyword == DEFAULT_PROVIDER).unwrap();
+    let p = PROVIDERS.iter().find(|p| p.keyword == default).unwrap_or(&PROVIDERS[0]);
     Resolved::Search { provider: p.name, url: p.template.replace("%s", &encode(t)) }
 }
 

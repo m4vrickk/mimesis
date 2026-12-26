@@ -6,7 +6,7 @@
         <item name="colorPrimaryDark">@color/mimesis_graphite</item>
         <item name="colorAccent">@color/mimesis_accent</item>
         <item name="colorControlActivated">@color/mimesis_accent</item>
-        <item name="colorControlHighlight">#33DDA86A</item>
+        <item name="colorControlHighlight">#33D0D0D0</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>

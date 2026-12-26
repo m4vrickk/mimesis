@@ -203,6 +203,30 @@ struct PageView {
 }
 
 // ---------------------------------------------------------------------------
+// Shortcut icons
+// ---------------------------------------------------------------------------
+
+/// Where a site keeps its icon by convention.
+fn favicon_url(page: &str) -> Option<url::Url> {
+    let u = url::Url::parse(page).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    u.join("/favicon.ico").ok()
+}
+
+/// A small PNG `data:` address for a downloaded icon, or `None` if it is not an image.
+fn icon_data_url(bytes: &[u8]) -> Option<String> {
+    let img = page::decode_image(bytes)?;
+    let rgba = image::RgbaImage::from_raw(img.w, img.h, img.rgba.clone())?;
+    let small = image::imageops::thumbnail(&rgba, 64, 64);
+    let mut png = std::io::Cursor::new(Vec::new());
+    small.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    let encoded: String = png.into_inner().iter().map(|b| format!("%{b:02X}")).collect();
+    Some(format!("data:image/png,{encoded}"))
+}
+
+// ---------------------------------------------------------------------------
 // Theme
 // ---------------------------------------------------------------------------
 
@@ -221,20 +245,20 @@ fn mix_region(dst: &mut Canvas, base: &Canvas, r: Rect, t: f32) {
     }
 }
 
-const BG: Color = Color { r: 24, g: 24, b: 25, a: 255 };
-const TOOLBAR: Color = Color { r: 37, g: 37, b: 38, a: 255 };
-const TEXT: Color = Color { r: 240, g: 240, b: 236, a: 255 };
-const MUTED: Color = Color { r: 158, g: 157, b: 152, a: 255 };
-/// the one warm accent: loading bar, focus rings, starred/active icons, primary buttons
-const ACCENT: Color = Color { r: 221, g: 168, b: 106, a: 255 };
-const FIELD: Color = Color { r: 52, g: 52, b: 53, a: 255 };
-const FIELD_HI: Color = Color { r: 70, g: 70, b: 71, a: 255 };
-const SURFACE: Color = Color { r: 44, g: 44, b: 45, a: 255 };
-const SEL: Color = Color { r: 92, g: 76, b: 54, a: 255 };
+const BG: Color = Color { r: 18, g: 18, b: 18, a: 255 };
+const TOOLBAR: Color = Color { r: 31, g: 31, b: 31, a: 255 };
+const TEXT: Color = Color { r: 232, g: 232, b: 232, a: 255 };
+const MUTED: Color = Color { r: 154, g: 154, b: 154, a: 255 };
+/// the light gray accent: loading bar, focus rings, starred/active icons, primary buttons
+const ACCENT: Color = Color { r: 208, g: 208, b: 208, a: 255 };
+const FIELD: Color = Color { r: 45, g: 45, b: 45, a: 255 };
+const FIELD_HI: Color = Color { r: 61, g: 61, b: 61, a: 255 };
+const SURFACE: Color = Color { r: 38, g: 38, b: 38, a: 255 };
+const SEL: Color = Color { r: 85, g: 85, b: 85, a: 255 };
 const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
-const BORDER: Color = Color { r: 72, g: 72, b: 73, a: 255 };
-const FIND_HIT: Color = Color { r: 255, g: 213, b: 0, a: 110 };
-const FIND_CUR: Color = Color { r: 255, g: 140, b: 0, a: 150 };
+const BORDER: Color = Color { r: 68, g: 68, b: 68, a: 255 };
+const FIND_HIT: Color = Color { r: 128, g: 128, b: 128, a: 90 };
+const FIND_CUR: Color = Color { r: 80, g: 80, b: 80, a: 150 };
 
 struct FindState {
     query: String,
@@ -273,7 +297,7 @@ const MENU: &[Row] = &[
     Row::Sep,
     Row::Item("History", "Ctrl+H"),
     Row::Item("Bookmarks", "Ctrl+B"),
-    Row::Item("Session and closed tabs", ""),
+    Row::Item("Recent tabs", ""),
     Row::Sep,
     Row::Zoom,
     Row::Item("Find in page", "Ctrl+F"),
@@ -300,6 +324,11 @@ pub struct App {
     fonts: FontSystem,
     tx: Sender<Request>,
     rx: Receiver<Response>,
+    /// Shortcut icons by icon address; `None` while downloading or if the site has none.
+    icons: HashMap<String, Option<String>>,
+    icons_pending: usize,
+    icon_tx: Sender<(String, Option<String>)>,
+    icon_rx: Receiver<(String, Option<String>)>,
     pages: HashMap<u64, PageView>,
     /// Most recently used tab ids, newest first (older pages are discarded to save memory).
     mru: Vec<u64>,
@@ -356,13 +385,14 @@ impl App {
         let (resp_tx, resp_rx) = channel();
         spawn_worker(req_rx, resp_tx);
         let fonts = FontSystem::load_system().expect("no fonts available");
-        let mut app = App { browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), visible: true, seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, preview: None, pinch_target: None, zoom_anchor: None, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, field: None, field_text: String::new(), native_ime: false, anim_t0: std::time::Instant::now(), menu_anim: Default::default(), tabs_anim: Default::default(), focus_epoch: 0, focus_sig: (0, None, 0), last_size_requested: (0, 0) };
+        let (icon_tx, icon_rx) = channel();
+        let mut app = App { icons: HashMap::new(), icons_pending: 0, icon_tx, icon_rx, browser, profile, fonts, tx: req_tx, rx: resp_rx, pages: HashMap::new(), mru: vec![], pending: HashMap::new(), visible: true, seq: 0, w, h, scale: scale.max(0.5), focus: Focus::Page, addr: String::new(), addr_sel: false, sugg: vec![], sugg_sel: None, find: None, menu_open: false, tabs_open: false, tabs_scroll: 0.0, preview: None, pinch_target: None, zoom_anchor: None, inset_top: 0.0, inset_bottom: 0.0, kb_shift: false, kb_sym: false, field: None, field_text: String::new(), native_ime: false, anim_t0: std::time::Instant::now(), menu_anim: Default::default(), tabs_anim: Default::default(), focus_epoch: 0, focus_sig: (0, None, 0), last_size_requested: (0, 0) };
         app.load_active();
         app
     }
 
     pub fn busy(&self) -> bool {
-        !self.pending.is_empty() || self.overlay_fading()
+        !self.pending.is_empty() || self.icons_pending > 0 || self.overlay_fading()
     }
 
     /// A menu or the tab switcher is still fading in, so frames must keep coming.
@@ -583,12 +613,13 @@ impl App {
     }
     fn card_rect(&self, i: usize) -> Rect {
         let s = self.s();
-        Rect { x: 12.0 * s, y: self.content_top() + 64.0 * s + i as f32 * 78.0 * s - self.tabs_scroll, w: self.w as f32 - 24.0 * s, h: 70.0 * s }
+        let w = (self.w as f32 - 36.0 * s) / 2.0;
+        Rect { x: 12.0 * s + (i % 2) as f32 * (w + 12.0 * s), y: self.content_top() + 64.0 * s + (i / 2) as f32 * 192.0 * s - self.tabs_scroll, w, h: 180.0 * s }
     }
     fn card_close_rect(&self, i: usize) -> Rect {
         let c = self.card_rect(i);
         let s = self.s();
-        Rect { x: c.right() - 46.0 * s, y: c.y + (c.h - 40.0 * s) / 2.0, w: 40.0 * s, h: 40.0 * s }
+        Rect { x: c.right() - 40.0 * s, y: c.y + 2.0 * s, w: 38.0 * s, h: 38.0 * s }
     }
     fn new_tab_btn_rect(&self) -> Rect {
         let s = self.s();
@@ -624,10 +655,14 @@ impl App {
         let s = self.s();
         Rect { x: 8.0 * s + i as f32 * 38.0 * s, y: self.tab_h() + 5.0 * s, w: 34.0 * s, h: 34.0 * s }
     }
+    fn home_rect(&self) -> Rect {
+        let s = self.s();
+        Rect { x: 6.0 * s, y: self.tab_h() + (self.bar_h() - 40.0 * s) / 2.0, w: 38.0 * s, h: 40.0 * s }
+    }
     fn addr_rect(&self) -> Rect {
         let s = self.s();
         if self.mobile() {
-            let x = 10.0 * s;
+            let x = self.home_rect().right() + 4.0 * s;
             let right = self.w as f32 - 8.0 * s - 38.0 * s - 42.0 * s - 6.0 * s;
             return Rect { x, y: self.tab_h() + (self.bar_h() - 44.0 * s) / 2.0, w: (right - x).max(40.0), h: 44.0 * s };
         }
@@ -710,28 +745,19 @@ impl App {
         match url {
             "about:newtab" | "about:home" | "about:welcome" => {
                 let mut tiles = String::new();
-                let mut seen: Vec<String> = vec![];
-                let mut add = |url: &str, title: &str, tiles: &mut String| {
-                    if seen.len() >= 12 || seen.iter().any(|u| browser::host_of(u) == browser::host_of(url)) || url.starts_with("about:") || title.starts_with("This page can't") {
-                        return;
-                    }
-                    seen.push(url.to_string());
-                    let name = if title.is_empty() { browser::host_of(url) } else { title.to_string() };
+                for (url, name) in self.shortcuts() {
                     let letter = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
-                    tiles.push_str(&format!("<a class=tile href=\"{u}\"><div class=ic>{l}</div><div class=nm>{n}</div></a>", u = esc(url), l = esc(&letter), n = esc(&name.chars().take(14).collect::<String>())));
-                };
-                for bm in &b.bookmarks {
-                    add(&bm.url, &bm.title, &mut tiles);
-                }
-                for e in b.search_history("", 40) {
-                    add(&e.url, &e.title, &mut tiles);
-                }
-                for (u, n) in [("https://m.youtube.com", "YouTube"), ("https://en.wikipedia.org", "Wikipedia"), ("https://github.com", "GitHub"), ("https://duckduckgo.com", "DuckDuckGo"), ("https://www.reddit.com", "Reddit"), ("https://news.ycombinator.com", "Hacker News"), ("https://www.bbc.com", "BBC"), ("https://www.google.com", "Google")] {
-                    add(u, n, &mut tiles);
+                    let icon = favicon_url(&url).and_then(|u| self.icons.get(u.as_str()).cloned().flatten());
+                    let face = match icon {
+                        Some(src) => format!("<div class=ic><img src=\"{src}\" width=32 height=32></div>"),
+                        None => format!("<div class=ic>{}</div>", esc(&letter)),
+                    };
+                    tiles.push_str(&format!("<a class=tile href=\"{u}\">{face}<div class=nm>{n}</div></a>", u = esc(&url), n = esc(&name.chars().take(14).collect::<String>())));
                 }
                 let shortcuts = if tiles.is_empty() { "<p class=hint>Sites you visit and bookmark show up here.</p>".to_string() } else { format!("<div class=grid>{}</div>", tiles) };
-                Some(format!("<!doctype html><html><head><title>New tab</title><style>body{{font-family:sans-serif;margin:0;background:#181819;color:#f0f0ec}}main{{max-width:520px;margin:0 auto;padding:48px 16px 24px;text-align:center}}.logo{{font-size:54px;font-weight:bold;color:#dda86a;margin:36px 0 4px}}.tag{{color:#9e9d98;margin:0 0 36px}}.grid{{display:flex;flex-wrap:wrap;justify-content:center}}.tile{{display:block;width:25%;box-sizing:border-box;padding:8px 2px;text-decoration:none;color:#f0f0ec}}.ic{{width:56px;height:56px;line-height:56px;margin:0 auto 8px;border-radius:28px;background:#343435;font-size:24px;font-weight:bold;color:#dda86a}}.nm{{font-size:12px;color:#9e9d98}}.hint{{color:#9e9d98}}h2{{font-size:14px;color:#9e9d98;text-align:left;margin:0 0 10px}}</style></head><body><main><div class=logo>Mimi</div><p class=tag>Search or enter an address above</p><h2>Shortcuts</h2>{}</main></body></html>", shortcuts))
+                Some(format!("<!doctype html><html><head><title>New tab</title><style>body{{font-family:sans-serif;margin:0;background:#121212;color:#e8e8e8}}main{{max-width:520px;margin:0 auto;padding:48px 16px 24px;text-align:center}}.logo{{font-size:54px;font-weight:bold;color:#e8e8e8;margin:36px 0 4px}}.search{{display:block;margin:24px 0 32px;padding:16px 22px;border-radius:28px;background:#2d2d2d;color:#9a9a9a;text-align:left;text-decoration:none}}.grid{{display:flex;flex-wrap:wrap;justify-content:center}}.tile{{display:block;width:25%;box-sizing:border-box;padding:8px 2px;text-decoration:none;color:#e8e8e8}}.ic{{width:56px;height:56px;line-height:56px;margin:0 auto 8px;border-radius:28px;background:#2d2d2d;font-size:24px;font-weight:bold;color:#e8e8e8}}.ic img{{display:block;margin:0 auto;padding-top:12px}}.nm{{font-size:12px;color:#9a9a9a}}.hint{{color:#9a9a9a}}h2{{font-size:14px;color:#9a9a9a;text-align:left;margin:0 0 10px}}</style></head><body><main><div class=logo>Mimi</div><a class=search href=\"mimi:focus-address\">Search or type URL</a>{}</main></body></html>", shortcuts))
             }
+            "about:settings" => Some(self.settings_html()),
             "about:bookmarks" => {
                 let mut body = String::new();
                 if b.bookmarks.is_empty() {
@@ -739,14 +765,14 @@ impl App {
                 }
                 for bm in &b.bookmarks {
                     let tags = bm.tags.iter().map(|t| format!("<span class='pill planned'>{}</span> ", esc(t))).collect::<String>();
-                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#8a8984'>{u}</small> {tags}</div>", u = esc(&bm.url), t = esc(if bm.title.is_empty() { &bm.url } else { &bm.title }), tags = tags));
+                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#8a8a8a'>{u}</small> {tags}</div>", u = esc(&bm.url), t = esc(if bm.title.is_empty() { &bm.url } else { &bm.title }), tags = tags));
                 }
                 Some(wrap("Bookmarks", &format!("{} saved", b.bookmarks.len()), &body))
             }
             "about:history" => {
                 let mut body = String::new();
                 for e in b.search_history("", 200) {
-                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#8a8984'>{u} &middot; {v} visit(s)</small></div>", u = esc(&e.url), t = esc(if e.title.is_empty() { &e.url } else { &e.title }), v = e.visits));
+                    body.push_str(&format!("<div class=box><a href=\"{u}\">{t}</a><br><small style='color:#8a8a8a'>{u} &middot; {v} visit(s)</small></div>", u = esc(&e.url), t = esc(if e.title.is_empty() { &e.url } else { &e.title }), v = e.visits));
                 }
                 if body.is_empty() {
                     body.push_str("<div class=box>Nothing here yet.</div>");
@@ -764,7 +790,7 @@ impl App {
                 }
                 for (i, c) in b.closed.iter().enumerate().rev() {
                     let u = c.history.get(c.index).cloned().unwrap_or_default();
-                    body.push_str(&format!("<div class=box><a href=\"mimi:reopen/{i}\">{t}</a><br><small style='color:#8a8984'>{u}</small></div>", i = i, t = esc(if c.title.is_empty() { &u } else { &c.title }), u = esc(&u)));
+                    body.push_str(&format!("<div class=box><a href=\"mimi:reopen/{i}\">{t}</a><br><small style='color:#8a8a8a'>{u}</small></div>", i = i, t = esc(if c.title.is_empty() { &u } else { &c.title }), u = esc(&u)));
                 }
                 body.push_str(&format!("<h2>Export (Markdown)</h2><pre>{}</pre>", esc(&b.export_tabs_markdown())));
                 Some(wrap("Session", "Open tabs, recently closed tabs and an export of this session.", &body))
@@ -790,6 +816,61 @@ impl App {
         }
     }
 
+    /// New tab shortcuts: bookmarks, then recent history, then well-known sites.
+    fn shortcuts(&self) -> Vec<(String, String)> {
+        let b = &self.browser;
+        let mut list: Vec<(String, String)> = vec![];
+        let mut add = |url: &str, title: &str| {
+            if list.len() >= 12 || list.iter().any(|(u, _)| browser::host_of(u) == browser::host_of(url)) || url.starts_with("about:") || title.starts_with("This page can't") {
+                return;
+            }
+            let name = if title.is_empty() { browser::host_of(url) } else { title.to_string() };
+            list.push((url.to_string(), name));
+        };
+        for bm in &b.bookmarks {
+            add(&bm.url, &bm.title);
+        }
+        for e in b.search_history("", 40) {
+            add(&e.url, &e.title);
+        }
+        for (u, n) in [("https://m.youtube.com", "YouTube"), ("https://en.wikipedia.org", "Wikipedia"), ("https://github.com", "GitHub"), ("https://duckduckgo.com", "DuckDuckGo"), ("https://www.reddit.com", "Reddit"), ("https://news.ycombinator.com", "Hacker News"), ("https://www.bbc.com", "BBC"), ("https://www.google.com", "Google")] {
+            add(u, n);
+        }
+        list
+    }
+
+    /// Download missing shortcut icons in the background; letters show until they arrive.
+    fn fetch_icons(&mut self) {
+        // unit tests stay off the network
+        if cfg!(test) {
+            return;
+        }
+        for (page, _) in self.shortcuts() {
+            let Some(icon) = favicon_url(&page) else { continue };
+            let key = icon.to_string();
+            if self.icons.contains_key(&key) {
+                continue;
+            }
+            self.icons.insert(key.clone(), None);
+            self.icons_pending += 1;
+            let tx = self.icon_tx.clone();
+            thread::spawn(move || {
+                let data = crate::net::fetch(&icon).ok().and_then(|r| icon_data_url(&r.bytes));
+                let _ = tx.send((key, data));
+            });
+        }
+    }
+
+    /// Chrome-like settings: grouped rows on cards.
+    fn settings_html(&self) -> String {
+        let row = |href: &str, title: &str, note: &str| format!("<a class=row href=\"{href}\"><div>{}</div><div class=note>{}</div></a>", esc(title), esc(note));
+        let engines: String = omnibox::PROVIDERS.iter().map(|p| row(&format!("mimi:settings/search/{}", p.keyword), p.name, if p.keyword == self.browser.search { "\u{2713} Selected" } else { "" })).collect();
+        let basics = [row("about:bookmarks", "Bookmarks", &format!("{} saved", self.browser.bookmarks.len())), row("about:history", "History", "Pages you visited"), row("about:sessionrestore", "Recent tabs", "Open and recently closed")].concat();
+        let privacy = [row("mimi:settings/clear-history", "Clear browsing history", &format!("{} entries", self.browser.history.len())), row("mimi:clear-site-data", "Clear cookies and site data", "Signs you out of sites"), row("about:site-data", "Site settings", "Zoom, reader mode, permissions")].concat();
+        let about = [row("about:version", "About Mimi", env!("CARGO_PKG_VERSION")), row("about:license", "License", "")].concat();
+        format!("<!doctype html><html><head><title>Settings</title><style>body{{font-family:sans-serif;margin:0;background:#121212;color:#e8e8e8}}main{{max-width:600px;margin:0 auto;padding:20px 12px}}h1{{font-size:24px;margin:0 4px 8px}}h2{{font-size:13px;color:#bdbdbd;margin:20px 4px 8px}}.card{{background:#1f1f1f;border-radius:14px;padding:4px 0}}.row{{display:block;padding:12px 16px;color:#e8e8e8;text-decoration:none;font-size:16px}}.note{{font-size:12px;color:#9a9a9a}}</style></head><body><main><h1>Settings</h1><h2>Search engine</h2><div class=card>{engines}</div><h2>Basics</h2><div class=card>{basics}</div><h2>Privacy and security</h2><div class=card>{privacy}</div><h2>About</h2><div class=card>{about}</div></main></body></html>")
+    }
+
     fn page_opts(&self, url: &str) -> RenderOptions {
         let site = self.site_for(url);
         RenderOptions { width: self.w.max(64), height: self.viewport_h() as u32, full_page: true, windowed: true, dump_layout: false, dump_dom: false, zoom: self.scale * site.zoom, site_zoom: site.zoom, scroll: 0 }
@@ -805,6 +886,9 @@ impl App {
         let tab = self.browser.tab().clone();
         let url = tab.url().to_string();
         self.addr = if url == browser::START_PAGE { String::new() } else { url.clone() };
+        if url == browser::START_PAGE {
+            self.fetch_icons();
+        }
         self.seq += 1;
         self.pending.insert(tab.id, self.seq);
         self.browser.tab_mut().loading = true;
@@ -825,10 +909,14 @@ impl App {
         }
         if input == "mimi:clear-site-data" {
             // only from our own settings page, never from a web page
-            if matches!(self.browser.tab().url(), "about:site-data" | "about:permissions") {
+            if matches!(self.browser.tab().url(), "about:site-data" | "about:permissions" | "about:settings") {
                 crate::storage::clear_all();
                 self.load_active();
             }
+            return;
+        }
+        if input == "mimi:focus-address" || input.starts_with("mimi:settings/") {
+            self.settings_command(input);
             return;
         }
         if let Some(rest) = input.strip_prefix("mimi:reopen/") {
@@ -842,7 +930,7 @@ impl App {
             }
             return;
         }
-        let target = match omnibox::resolve(input) {
+        let target = match omnibox::resolve_with(input, &self.browser.search) {
             Resolved::Url(u) => u,
             Resolved::Search { url, .. } => url,
             // Calculator and conversions are shown as a page keyed by the typed text.
@@ -853,6 +941,26 @@ impl App {
         self.sugg.clear();
         self.load_active();
         self.save();
+    }
+
+    /// Buttons on the new tab and settings pages.
+    fn settings_command(&mut self, command: &str) {
+        let url = self.browser.tab().url().to_string();
+        if command == "mimi:focus-address" && url == browser::START_PAGE {
+            self.focus = Focus::Address;
+            self.addr_sel = true;
+            self.update_suggestions();
+        } else if url == "about:settings" {
+            if let Some(kw) = command.strip_prefix("mimi:settings/search/") {
+                if omnibox::search_url(kw, "").is_some() {
+                    self.browser.search = kw.to_string();
+                }
+            } else if command == "mimi:settings/clear-history" {
+                self.browser.clear_history();
+            }
+            self.save();
+            self.load_active();
+        }
     }
 
     /// A link or script in the current page asks to open `href`. Unlike `go`, the address
@@ -913,6 +1021,17 @@ impl App {
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
         self.run_due_timers();
+        let mut new_icons = false;
+        while let Ok((key, data)) = self.icon_rx.try_recv() {
+            self.icons_pending = self.icons_pending.saturating_sub(1);
+            new_icons |= data.is_some();
+            self.icons.insert(key, data);
+        }
+        // redraw the new tab page, but never while the user is typing an address
+        if new_icons && self.browser.tab().url() == browser::START_PAGE && self.focus != Focus::Address {
+            self.load(true);
+            changed = true;
+        }
         while let Ok(r) = self.rx.try_recv() {
             if self.pending.get(&r.tab_id) != Some(&r.seq) {
                 continue; // stale (superseded by a newer navigation)
@@ -1037,7 +1156,7 @@ impl App {
             }
             Input::Wheel { dy } => {
                 if self.tabs_open {
-                    let total = self.browser.tabs.len() as f32 * 78.0 * self.s() + 80.0 * self.s();
+                    let total = self.browser.tabs.len().div_ceil(2) as f32 * 192.0 * self.s() + 80.0 * self.s();
                     let max = (total - self.viewport_h()).max(0.0);
                     self.tabs_scroll = (self.tabs_scroll + dy).clamp(0.0, max);
                 } else {
@@ -1217,6 +1336,10 @@ impl App {
                 self.after_tab_change_reload();
             } else if desktop && Self::inside(self.btn(2), x, y) {
                 self.reload_or_stop();
+            } else if !desktop && Self::inside(self.home_rect(), x, y) {
+                self.tabs_open = false;
+                let home = self.browser.start_page.clone();
+                self.go(&home);
             } else if self.zoom_chip_rect().is_some_and(|r| Self::inside(r, x, y)) {
                 self.zoom_reset();
             } else if Self::inside(self.addr_rect(), x, y) {
@@ -1346,14 +1469,14 @@ impl App {
             }
             "History" => self.go("about:history"),
             "Bookmarks" => self.go("about:bookmarks"),
-            "Session and closed tabs" => self.go("about:sessionrestore"),
+            "Recent tabs" => self.go("about:sessionrestore"),
             "Find in page" => self.open_find(),
             "Reader mode" => {
                 let r = !self.browser.tab().reader;
                 self.browser.tab_mut().reader = r;
                 self.load_active();
             }
-            "Settings" => self.go("about:config"),
+            "Settings" => self.go("about:settings"),
             "About Mimi" => self.go("about:version"),
             _ => {}
         }
@@ -1454,7 +1577,7 @@ impl App {
         if q.is_empty() {
             return;
         }
-        match omnibox::resolve(&q) {
+        match omnibox::resolve_with(&q, &self.browser.search) {
             Resolved::Calc(v) => self.sugg.push((format!("{} = {}", q, v), q.clone())),
             Resolved::Convert(v) => self.sugg.push((v, q.clone())),
             Resolved::Search { provider, url } => self.sugg.push((format!("Search {} for \"{}\"", provider, q), url)),
@@ -1708,6 +1831,12 @@ impl App {
                     }
                 }
             }
+            "home" => {
+                let pts = [(-8.0, -1.0), (0.0, -8.0), (8.0, -1.0), (8.0, 8.0), (-8.0, 8.0), (-8.0, -1.0)];
+                for w in pts.windows(2) {
+                    c.line(cx + w[0].0 * s, cy + w[0].1 * s, cx + w[1].0 * s, cy + w[1].1 * s, t, color);
+                }
+            }
             "search" => {
                 c.arc(cx - 1.5 * s, cy - 1.5 * s, 5.5 * s, 0.0, 6.3, t, color);
                 c.line(cx + 2.5 * s, cy + 2.5 * s, cx + 7.0 * s, cy + 7.0 * s, t, color);
@@ -1799,7 +1928,7 @@ impl App {
         for (i, r) in strip.iter().enumerate() {
             let t = &self.browser.tabs[i];
             let active = i == self.browser.active;
-            c.fill_rrect(Rect { x: r.x, y: r.y, w: r.w, h: r.h + 8.0 * s }, 8.0 * s, if active { TOOLBAR } else { Color { r: 31, g: 31, b: 32, a: 255 } }, None, 1.0);
+            c.fill_rrect(Rect { x: r.x, y: r.y, w: r.w, h: r.h + 8.0 * s }, 8.0 * s, if active { TOOLBAR } else { Color { r: 24, g: 24, b: 24, a: 255 } }, None, 1.0);
             let mut title = t.display_title();
             if t.loading {
                 title = format!("… {}", title);
@@ -1826,6 +1955,9 @@ impl App {
             self.icon(&mut c, self.btn(0), "back", if tab.can_back() { TEXT } else { BORDER });
             self.icon(&mut c, self.btn(1), "forward", if tab.can_forward() { TEXT } else { BORDER });
             self.icon(&mut c, self.btn(2), if self.loading() { "close" } else { "reload" }, TEXT);
+        }
+        if mobile {
+            self.icon(&mut c, self.home_rect(), "home", TEXT);
         }
         let a = self.addr_rect();
         c.fill_rrect(a, a.h / 2.0, if self.focus == Focus::Address { FIELD_HI } else { FIELD }, None, 1.0);
@@ -2012,8 +2144,14 @@ impl App {
                     title = format!("… {}", title);
                 }
                 let url = if t.url() == browser::START_PAGE { "New tab".to_string() } else { t.url().to_string() };
-                self.label(&mut c, &title, r.x + 18.0 * s, r.y + 24.0 * s, 16.0 * s, TEXT, true, Some(r.w - 80.0 * s));
-                self.label(&mut c, &url, r.x + 18.0 * s, r.y + 48.0 * s, 12.0 * s, MUTED, false, Some(r.w - 80.0 * s));
+                // Chrome-style card: title bar above a preview area
+                c.fill_rrect(Rect { x: r.x + 8.0 * s, y: r.y + 42.0 * s, w: r.w - 16.0 * s, h: r.h - 50.0 * s }, 8.0 * s, BG, Some(clip), 1.0);
+                if r.y + 24.0 * s > clip.y {
+                    self.label(&mut c, &title, r.x + 12.0 * s, r.y + 22.0 * s, 14.0 * s, TEXT, true, Some(r.w - 54.0 * s));
+                }
+                if r.y + 112.0 * s > clip.y {
+                    self.label(&mut c, &url, r.x + 16.0 * s, r.y + 112.0 * s, 12.0 * s, MUTED, false, Some(r.w - 32.0 * s));
+                }
                 self.icon(&mut c, self.card_close_rect(i), "close", MUTED);
             }
         }
@@ -2262,6 +2400,38 @@ document.getElementById('q').addEventListener('input',function(e){document.getEl
         assert_eq!(app.browser.tab().url(), before);
         assert_eq!(app.browser.tabs.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_change_only_from_the_settings_page() {
+        let (mut app, dir) = temp_app("settings");
+        app.handle(Input::Resize { w: 900, h: 1950, scale: 2.5 });
+        app.go("data:text/html,x");
+        app.wait_idle(8000);
+        app.go("mimi:settings/search/g");
+        assert_eq!(app.browser.search, "ddg");
+        app.go("about:settings");
+        app.wait_idle(8000);
+        app.go("mimi:settings/search/g");
+        app.go("how do tabs work");
+        assert!(app.browser.tab().url().starts_with("https://www.google.com/search"));
+        // the phone toolbar's home button
+        let h = app.home_rect();
+        app.handle(Input::Click { x: h.x + h.w / 2.0, y: h.y + h.h / 2.0, mods: Mods::default(), middle: false });
+        assert_eq!(app.browser.tab().url(), browser::START_PAGE);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shortcut_icons_become_small_data_images() {
+        assert_eq!(favicon_url("https://github.com/a/b?c").unwrap().as_str(), "https://github.com/favicon.ico");
+        assert!(favicon_url("file:///etc/passwd").is_none());
+        let mut ico = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(128, 128, image::Rgba([255, 0, 0, 255])).write_to(&mut ico, image::ImageFormat::Png).unwrap();
+        let data = icon_data_url(ico.get_ref()).unwrap();
+        let loaded = crate::net::fetch(&url::Url::parse(&data).unwrap()).unwrap();
+        assert_eq!(page::decode_image(&loaded.bytes).unwrap().w, 64);
+        assert!(icon_data_url(b"<html>not found</html>").is_none());
     }
 
     #[test]

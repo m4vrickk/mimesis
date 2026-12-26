@@ -35,7 +35,7 @@ about:memory|planned|
 about:performance|planned|
 about:processes|planned|
 about:flags|planned|
-about:settings|planned|
+about:settings|partial|Search engine, privacy and about settings
 about:downloads|planned|
 about:history|done|Generated from live history data
 about:cache|planned|

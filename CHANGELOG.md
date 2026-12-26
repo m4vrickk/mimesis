@@ -9,6 +9,8 @@
 - `insertBefore` can no longer create a cycle in the DOM.
 
 ### Added
+- New tab shortcuts show each site's icon.
+- Grayscale theme, a Chrome-like phone toolbar, new tab page and tab grid, and a settings page.
 - Zoom levels with instant preview, a menu zoom control and Ctrl+wheel.
 - Chrome-style menu, security icon and stop button.
 - Cookies (including `document.cookie`) and persistent `localStorage`, per profile.
